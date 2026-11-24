@@ -19,39 +19,95 @@ process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 // ---------------------------------------------------------------------------
 
 let uuidCounter = 0;
+/** Rows handed to SettingsList — the fake records them, so the suite can assert
+ * on what the extension builds without depending on pi-tui's renderer. */
+const settingsListCalls: { items: Any[]; onChange: (id: string, value: string) => void }[] = [];
 mock.module("@earendil-works/pi-coding-agent", () => ({
 	convertToLlm: (v: unknown) => v,
 	serializeConversation: (v: unknown) => JSON.stringify(v),
 }));
 mock.module("@earendil-works/pi-tui", () => ({
-	Container: class {},
+	// Layout container: mirrors pi-tui's children plumbing (the array and the
+	// add/remove helpers), which the settings view relies on. No rendering.
+	Container: class {
+		children: Any[] = [];
+		addChild(child: Any): void {
+			this.children.push(child);
+		}
+		removeChild(child: Any): void {
+			const index = this.children.indexOf(child);
+			if (index !== -1) this.children.splice(index, 1);
+		}
+		clear(): void {
+			this.children = [];
+		}
+		invalidate(): void {}
+		render(): string[] {
+			return [];
+		}
+	},
 	Text: class {},
 	Spacer: class {},
 	Input: class {},
 	SelectList: class {},
 	fuzzyFilter: () => [],
 	getKeybindings: () => ({}),
+	SettingsList: class {
+		constructor(
+			items: Any[],
+			_maxVisible: number,
+			_theme: Any,
+			onChange: (id: string, value: string) => void,
+			_onCancel: () => void,
+		) {
+			settingsListCalls.push({ items, onChange });
+		}
+		selectItem(): void {}
+		handleInput(): void {}
+		render(): string[] {
+			return [];
+		}
+		invalidate(): void {}
+	},
 }));
+// pi-ai's thinking-level helpers, mirrored verbatim from dist/models.js
+// (EXTENDED_THINKING_LEVELS + getSupportedThinkingLevels + clampThinkingLevel).
+// The repo carries no node_modules — pi supplies these packages at runtime — so
+// the suite cannot import the real module. Keep the order/algorithm in sync with
+// pi: `clampThinkingLevel` searches UP first, then down.
+const EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type AnyLevel = (typeof EXTENDED_THINKING_LEVELS)[number];
+
+function getSupportedThinkingLevels(model: Any): AnyLevel[] {
+	if (!model.reasoning) return ["off"];
+	return EXTENDED_THINKING_LEVELS.filter((level) => {
+		const mapped = model.thinkingLevelMap?.[level];
+		if (mapped === null) return false;
+		if (level === "xhigh" || level === "max") return mapped !== undefined;
+		return true;
+	});
+}
+
+function clampThinkingLevel(model: Any, level: string): string {
+	const available = getSupportedThinkingLevels(model);
+	if ((available as readonly string[]).includes(level)) return level;
+	const requested = EXTENDED_THINKING_LEVELS.indexOf(level as AnyLevel);
+	if (requested === -1) return available[0] ?? "off";
+	for (let i = requested; i < EXTENDED_THINKING_LEVELS.length; i++) {
+		const candidate = EXTENDED_THINKING_LEVELS[i] as AnyLevel;
+		if (available.includes(candidate)) return candidate;
+	}
+	for (let i = requested - 1; i >= 0; i--) {
+		const candidate = EXTENDED_THINKING_LEVELS[i] as AnyLevel;
+		if (available.includes(candidate)) return candidate;
+	}
+	return available[0] ?? "off";
+}
+
 mock.module("@earendil-works/pi-ai", () => ({
 	uuidv7: () => `test-uuid-${++uuidCounter}`,
-	// Mirrors pi-ai's clampThinkingLevel (same file: models.ts).
-	clampThinkingLevel: (model: Any, level: string) => {
-		const order = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-		const supported = !model.reasoning
-			? ["off"]
-			: order.filter((l) => {
-					const mapped = model.thinkingLevelMap?.[l];
-					if (mapped === null) return false;
-					if (l === "xhigh" || l === "max") return mapped !== undefined;
-					return true;
-				});
-		if (supported.includes(level)) return level;
-		const i = order.indexOf(level);
-		if (i === -1) return supported[0] ?? "off";
-		for (let j = i; j < order.length; j++) if (supported.includes(order[j])) return order[j];
-		for (let j = i - 1; j >= 0; j--) if (supported.includes(order[j])) return order[j];
-		return supported[0] ?? "off";
-	},
+	clampThinkingLevel,
+	getSupportedThinkingLevels,
 }));
 
 type Any = any;
@@ -294,47 +350,52 @@ test("the chunk cache is isolated by session, resolved model, and budgets", asyn
 // Thinking effort: explicit, validated, budgeted
 // ---------------------------------------------------------------------------
 
-test("thinking effort is explicit, uniform per model metadata; unsupported warns", async () => {
+test("thinking is inherit by default; an explicit level is clamped to what the model supports", async () => {
 	// Muse-spark shape: thinking model whose map excludes "off" (null).
 	const model = { ...makeModel("prov", "think-model", 16000), thinkingLevelMap: { off: null } };
 
+	// Absent setting = inherit: no level is sent, nothing changes for existing users.
 	writeRawSettings({ model: "session" });
 	const absent = makeCtx({ sessionId: "think-absent", model });
 	await compactHandler(makeEvent(turns(4, "absent")), absent.ctx);
 	expect(absent.completeCalls.length).toBeGreaterThan(0);
-	expect(absent.completeCalls.every((c: Any) => c.options?.reasoning === "low")).toBe(true);
+	expect(absent.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
 	expect(absent.notifications.some((n) => n.level === "warning" && n.message.includes("reasoning"))).toBe(false);
 
+	// An explicit level is forwarded as-is (case-insensitive on read).
 	writeRawSettings({ model: "session", reasoning: "Medium" });
 	const medium = makeCtx({ sessionId: "think-medium", model });
 	await compactHandler(makeEvent(turns(4, "medium")), medium.ctx);
 	expect(medium.completeCalls.every((c: Any) => c.options?.reasoning === "medium")).toBe(true);
 
-	// "off" is unsupported here: nearest supported is "minimal".
+	// "off" and null both mean inherit: no level is sent, and no warning is raised.
 	writeRawSettings({ model: "session", reasoning: "off" });
 	const off = makeCtx({ sessionId: "think-off", model });
 	await compactHandler(makeEvent(turns(4, "off")), off.ctx);
-	expect(off.notifications.some((n) => n.level === "warning" && n.message.includes('using "minimal"'))).toBe(true);
-	expect(off.completeCalls.every((c: Any) => c.options?.reasoning === "minimal")).toBe(true);
+	expect(off.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
+	expect(off.notifications.some((n) => n.message.includes("reasoning"))).toBe(false);
 
-	// Beyond this model's range: nearest supported downward is "high".
+	// Beyond this model's range (xhigh needs an explicit map): clamped, loudly.
 	writeRawSettings({ model: "session", reasoning: "xhigh" });
 	const xhigh = makeCtx({ sessionId: "think-xhigh", model });
 	await compactHandler(makeEvent(turns(4, "xhigh")), xhigh.ctx);
 	expect(xhigh.completeCalls.every((c: Any) => c.options?.reasoning === "high")).toBe(true);
+	expect(xhigh.notifications.some((n) => n.level === "warning" && n.message.includes('using "high"'))).toBe(true);
 
-	// Non-thinking model: nearest supported is "off", so the option is omitted.
+	// Non-thinking model: an explicit level clamps to "off", so the option is omitted.
 	const plain = { ...makeModel("prov", "plain-model", 16000), reasoning: false };
-	writeRawSettings({ model: "session" });
+	writeRawSettings({ model: "session", reasoning: "low" });
 	const plainCtx = makeCtx({ sessionId: "think-plain", model: plain });
 	await compactHandler(makeEvent(turns(4, "plain")), plainCtx.ctx);
 	expect(plainCtx.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
+	expect(plainCtx.notifications.some((n) => n.level === "warning" && n.message.includes('using "off"'))).toBe(true);
 
+	// Junk is rejected on read and ignored — inherit remains, never forwarded raw.
 	writeRawSettings({ model: "session", reasoning: "ultra" });
 	const junk = makeCtx({ sessionId: "think-junk", model });
 	await compactHandler(makeEvent(turns(4, "junk")), junk.ctx);
 	expect(junk.notifications.some((n) => n.level === "warning" && n.message.includes("reasoning"))).toBe(true);
-	expect(junk.completeCalls.every((c: Any) => c.options?.reasoning === "low")).toBe(true);
+	expect(junk.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
 });
 
 test("requested maxTokens covers the visible budget plus thinking headroom", async () => {
@@ -357,4 +418,55 @@ test("requested maxTokens covers the visible budget plus thinking headroom", asy
 	await compactHandler(bigEvent, bigCtx.ctx);
 	expect(bigCtx.completeCalls.length).toBeGreaterThan(0);
 	expect(bigCtx.completeCalls.every((c: Any) => c.options?.maxTokens === 13107 + 8192)).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// /compact-model settings list
+// ---------------------------------------------------------------------------
+
+test("/compact-model opens a settings list: model, thinking and budget provenance", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	const summarizer = makeModel("prov", "summarizer-model", 64000);
+	writeRawSettings({ model: "session" });
+
+	// Session mode resolves to the chat's model — here the same 64k entry, so the
+	// auto prompt cap saturates at 32000 and the ceiling follows from it.
+	const { ctx, notifications } = makeCtx({ sessionId: "ui-rows", model: summarizer, available: [summarizer] });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+
+	await command.handler("", ctx);
+
+	const call = settingsListCalls.at(-1);
+	expect(call).toBeDefined();
+	const items = call!.items;
+	expect(items.map((i: Any) => i.id)).toEqual(["model", "thinking", "replyCap", "promptCap", "ceiling", "charsPerToken"]);
+
+	// Session mode + a 64k summarizer: the auto prompt cap saturates at 32000.
+	const byId = (id: string) => items.find((i: Any) => i.id === id);
+	expect(byId("model").currentValue).toBe("session — follow the chat's model (current: prov/summarizer-model)  ← current summarizer");
+	expect(byId("promptCap").currentValue).toBe("auto · 32k");
+	expect(byId("ceiling").currentValue).toBe("auto · 16k");
+	expect(byId("replyCap").currentValue).toBe("auto");
+	expect(byId("charsPerToken").currentValue).toBe("3 (default)");
+
+	// Thinking starts at inherit and offers only levels the model supports
+	// (xhigh/max need an explicit thinkingLevelMap entry).
+	expect(byId("thinking").currentValue).toBe("inherit");
+	expect(byId("thinking").values).toEqual(["inherit", "minimal", "low", "medium", "high"]);
+
+	// Changing a row persists it; "inherit" removes the key instead of storing it.
+	call!.onChange("thinking", "low");
+	expect(readRawSettings()).toEqual({ model: "session", reasoning: "low" });
+	expect(notifications.some((n) => n.message.includes("Thinking effort: low"))).toBe(true);
+
+	settingsListCalls.at(-1)!.onChange("thinking", "inherit");
+	expect(readRawSettings()).toEqual({ model: "session" });
+
+	// The Model row maps its display string back to a saved ref.
+	const modelRow = settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "model");
+	expect(modelRow.currentValue).toContain("session");
 });

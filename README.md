@@ -20,7 +20,7 @@ pi install git:github.com/Glashkoff/pi-refine-compact
 
 ## Use
 
-1. Run `/compact-model` in pi and pick the summarization mode (the menu is the same style as `/model`, with context sizes shown): `off — pi's native compaction`, `session — follow the chat's model`, or a fixed `provider/id`.
+1. Run `/compact-model` in pi. It opens a settings list: **Model** is the summarization mode (`off — pi's native compaction`, `session — follow the chat's model`, or a fixed `provider/id`, the same compact picker as `/model` with context sizes), **Thinking** is the summarizer's thinking effort (`inherit` by default — the provider default, exactly as shipped in 0.2.1 — or `minimal`/`low`/`medium`/`high`/… as far as the chosen model supports), and the budget rows show what is in effect and where each value comes from (`auto · 13.1k` versus an explicit number).
 2. Work until it's time to compact — manually via `/compact`, or automatically at the context threshold.
 
 That's it. `off` (the default) — or a disabled extension — leaves pi's stock behavior untouched; `session` runs the refine pipeline on whatever model the chat is using at compaction time.
@@ -45,7 +45,7 @@ Every field is optional. An omitted field means **auto** — a formula derived f
 | `maxOutputTokens` | int ≥ 0 | `min(max(2048, 0.8 × reserveTokens), sumCtx − maxPromptTokens − ~1000)` | `maxTokens` for summarizer calls; clamped to the model's free headroom (the clamp applies to the auto value; an explicit setting is used as-is, with a warning if it exceeds the headroom) |
 | `summaryCeilingTokens` | int ≥ 0 | `min(0.35 × summarizer ctx, 0.5 × maxPromptTokens)` | When the accumulated summary exceeds this, the checkpoint itself is compressed |
 | `charsPerToken` | number ≥ 1 | `3` | Chars-per-token estimate for your typical conversation language (see below) |
-| `reasoning` | thinking level \| `"off"` \| `null` | `"low"` | Thinking effort for summarizer calls (shares the reply cap with the visible summary). Resolved to the nearest level the model supports (warns on change); `"off"`/`null` mean no thinking is requested. |
+| `reasoning` | thinking level \| `"inherit"` \| `"off"` \| `null` | `"inherit"` | Thinking effort for summarizer calls (shares the reply cap with the visible summary). `"inherit"`, `"off"` and `null` all mean *send no level* — the provider default, so nothing changes until you pick a level here or in the settings list. An explicit level is resolved to the nearest one the model supports (warns on change). |
 
 The auto prompt cap is `min(32000, 0.5 × summarizer ctx)` — e.g. 16000 tokens on the 32k fallback window, 32000 for any summarizer with ≥ 64k context. It scales down for smaller summarizers so the cap always leaves room for instructions, the previous summary, and the reply. If you want large summarizers to receive larger chunks, set `maxPromptTokens` explicitly.
 

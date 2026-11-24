@@ -3,8 +3,11 @@
  * with a summarizer model of your choice, using chunked refine summarization.
  *
  * Usage:
- *   /compact-model — pick the summarization model (menu like /model). The
+ *   /compact-model — summarizer settings: a flat list with the model (a submenu
+ *   using pi's own picker recipe, i.e. `/model` with context sizes), the thinking
+ *   effort (inherit by default) and the budget rows with their provenance. The
  *   choice is persisted in $PI_CODING_AGENT_DIR/pi-refine-compact-settings.json.
+ *   Settings live in $PI_CODING_AGENT_DIR/pi-refine-compact-settings.json.
  *   `null` = pi's stock compaction; `"session"` = refine with the session's
  *   current model, captured once at compaction time; `"provider/id"` = that model.
  *
@@ -47,8 +50,8 @@
  */
 
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
-import { clampThinkingLevel, uuidv7, type ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { Container, fuzzyFilter, getKeybindings, Input, type SelectItem, SelectList, Spacer, Text } from "@earendil-works/pi-tui";
+import { clampThinkingLevel, getSupportedThinkingLevels, uuidv7, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { Container, fuzzyFilter, getKeybindings, Input, SettingsList, type SettingItem, type SettingsListTheme, type SelectItem, SelectList, Spacer, Text } from "@earendil-works/pi-tui";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -129,15 +132,18 @@ function parseSettings(raw: unknown, warn: (msg: string) => void): CompactorSett
 		if (parsed !== undefined) out[key] = parsed;
 	}
 	const reasoning = r.reasoning;
-	if (reasoning === null) out.reasoning = null;
+	// "inherit", null and "off" all mean "send no level" — normalize them to one
+	// value so the file and the settings list never show a false choice.
+	if (reasoning === null) out.reasoning = REASONING_INHERIT;
 	else if (typeof reasoning === "string") {
 		const level = reasoning.trim().toLowerCase();
 		// Never forward raw input: unclamped providers map unknown levels
 		// (including "off") to maximum effort.
-		if ((THINKING_LEVELS as readonly string[]).includes(level) || level === "off") out.reasoning = level;
-		else warn(`reasoning: expected minimal/low/medium/high/xhigh/max/off — ignoring (auto: low)`);
+		if (level === REASONING_INHERIT || level === "off") out.reasoning = REASONING_INHERIT;
+		else if ((THINKING_LEVELS as readonly string[]).includes(level)) out.reasoning = level;
+		else warn(`reasoning: expected inherit/minimal/low/medium/high/xhigh/max/off — ignoring (auto: inherit)`);
 	}
-	else if (reasoning !== undefined) warn(`reasoning: expected minimal/low/medium/high/xhigh/max/off — ignoring (auto: low)`);
+	else if (reasoning !== undefined) warn(`reasoning: expected inherit/minimal/low/medium/high/xhigh/max/off — ignoring (auto: inherit)`);
 	const cpt = r.charsPerToken;
 	if (cpt !== undefined) {
 		if (typeof cpt === "number" && Number.isFinite(cpt) && cpt >= 1) out.charsPerToken = cpt;
@@ -318,10 +324,231 @@ const VIRTUAL_MODEL_API = "pi-virtual";
 /** `settings.model` value that refines with the session's current model. */
 const SESSION_MODEL_MARKER = "session";
 
+/** `settings.reasoning` value meaning "send no thinking level" (provider default).
+ * `null` and `"off"` normalize to it: all three mean the same request. */
+const REASONING_INHERIT = "inherit";
+
 /** Custom-entry type for the compaction progress log (durable, not sent to LLM). */
 const PROGRESS_ENTRY_TYPE = "refine-compact-progress";
+
+// ----------------------------------------------------------------------------
+// /compact-model settings list — rows, theme, submenu and value formatting
+// ----------------------------------------------------------------------------
+
+/** A registry entry, as accepted by the thinking-level helpers. */
+type CatalogModel = Parameters<typeof getSupportedThinkingLevels>[0];
+
+/** Settings row ids (they double as dispatch keys and SettingsList item ids). */
+const ROW = {
+	model: "model",
+	thinking: "thinking",
+	replyCap: "replyCap",
+	promptCap: "promptCap",
+	ceiling: "ceiling",
+	charsPerToken: "charsPerToken",
+} as const;
+
+/** Compact token count for display: 32000 → "32k", 13107 → "13.1k". */
+function formatK(tokens: number): string {
+	const k = tokens / 1000;
+	return `${k >= 100 ? Math.round(k) : Math.round(k * 10) / 10}k`;
+}
+
+/** pi's own SettingsListTheme mapping, mirrored so no internal import is needed. */
+function settingsListTheme(theme: PickerTheme): SettingsListTheme {
+	return {
+		label: (text, selected) => (selected ? theme.fg("accent", text) : text),
+		value: (text, selected) => (selected ? theme.fg("accent", text) : theme.fg("muted", text)),
+		description: (text) => theme.fg("dim", text),
+		cursor: theme.fg("accent", "→ "),
+		hint: (text) => theme.fg("dim", text),
+	};
+}
+
+/** The model menu: "off", "session", then every physical catalog entry. */
+function buildModelChoices(
+	settings: CompactorSettings,
+	available: CatalogModel[],
+	sessionLabel: string,
+): { labels: string[]; refs: (string | null)[] } {
+	const mark = (ref: string | null) => (settings.model === ref ? "  ← current summarizer" : "");
+	const labels: string[] = [
+		`off — pi's native compaction${mark(null)}`,
+		`session — follow the chat's model (current: ${sessionLabel})${mark(SESSION_MODEL_MARKER)}`,
+	];
+	const refs: (string | null)[] = [null, SESSION_MODEL_MARKER];
+	for (const m of available) {
+		const ref = `${m.provider}/${m.id}`;
+		const ctxK = m.contextWindow > 0 ? `${Math.round(m.contextWindow / 1000)}k ctx` : "ctx ?";
+		labels.push(`${ref}   [${ctxK}]${mark(ref)}`);
+		refs.push(ref);
+	}
+	return { labels, refs };
+}
+
+/** Confirmation line after a model choice — kept identical in TUI and headless mode. */
+function modelSelectionMessage(ref: string | null, sessionLabel: string): string {
+	if (ref === SESSION_MODEL_MARKER) return `Summarization will be performed by the session model (${sessionLabel})`;
+	if (ref) return `Summarization will be performed by ${ref}`;
+	return "Compaction stays on pi's stock behavior (native, no refinement)";
+}
+
+interface SettingsViewDeps {
+	sessionLabel: string;
+	available: CatalogModel[];
+	/** The summarizer these settings would run on, or undefined for native mode. */
+	resolveModel(settings: CompactorSettings): CatalogModel | undefined;
+	save(next: CompactorSettings): void;
+	notify(message: string): void;
+}
+
+/**
+ * `/compact-model` in TUI mode: one flat SettingsList (pi's own component) with
+ * the model as a submenu and the thinking effort as a cycled value. Budgets are
+ * shown with their provenance — explicit, `auto · <derived>`, or a plain default —
+ * so the settings file never has to be opened to know what is in effect.
+ */
+class CompactSettingsView extends Container {
+	focused = false;
+	private readonly listTheme: SettingsListTheme;
+	private list: SettingsList;
+	private items: SettingItem[] = [];
+	private modelRefs = new Map<string, string | null>();
+
+	constructor(
+		private settings: CompactorSettings,
+		private readonly deps: SettingsViewDeps,
+		private readonly theme: PickerTheme,
+		private readonly done: () => void,
+	) {
+		super();
+		this.listTheme = settingsListTheme(theme);
+		this.addChild(new Text(theme.fg("accent", "pi-refine-compact · settings"), 0, 0));
+		this.addChild(new Spacer(1));
+		this.list = this.buildList(ROW.model);
+		this.addChild(this.list);
+	}
+
+	handleInput(data: string): void {
+		this.list.handleInput(data);
+	}
+
+	/** Rows depend on the chosen model (window size, thinking support), so a
+	 * model change rebuilds the list and keeps the cursor on that row. */
+	private buildList(selectId: string): SettingsList {
+		this.buildRows();
+		const list = new SettingsList(
+			this.items,
+			Math.min(this.items.length, 12),
+			this.listTheme,
+			(id, value) => this.handleChange(id, value),
+			() => this.done(),
+		);
+		list.selectItem(selectId);
+		return list;
+	}
+
+	private buildRows(): void {
+		const s = this.settings;
+		const model = this.deps.resolveModel(s);
+		const sumCtx = model && model.contextWindow > 0 ? model.contextWindow : 32768;
+		const autoPrompt = Math.min(DEFAULTS.maxPromptTokens, Math.round(sumCtx * 0.5));
+		const promptCap = s.maxPromptTokens ?? autoPrompt;
+		const autoCeiling = Math.min(Math.round(sumCtx * DEFAULTS.summaryCeilingFraction), Math.round(promptCap * 0.5));
+
+		const { labels, refs } = buildModelChoices(s, this.deps.available, this.deps.sessionLabel);
+		const known = refs.findIndex((ref) => (ref ?? null) === (s.model ?? null));
+		const modelValue = known !== -1 ? (labels[known] as string) : s.model ? `${s.model} (not in catalog)` : (labels[0] as string);
+		this.modelRefs = new Map<string, string | null>([[modelValue, s.model ?? null]]);
+
+		// Only levels the model actually supports are offered; "off" is folded into
+		// "inherit" (both send no level), so the row never shows a false choice.
+		const levels = model && model.reasoning !== false
+			? getSupportedThinkingLevels(model).filter((level) => level !== "off")
+			: [];
+		const thinking = s.reasoning ?? REASONING_INHERIT;
+
+		this.items = [
+			{
+				id: ROW.model,
+				label: "Model",
+				description: "Summarizer for /compact — \"off\" keeps pi's stock compaction, \"session\" follows the chat's model.",
+				currentValue: modelValue,
+				submenu: (_current, done) =>
+					new ModelPicker(
+						labels.map((label, i) => ({ value: labels[i] as string, label })),
+						this.theme,
+						(value) => done(value),
+					),
+			},
+			{
+				id: ROW.thinking,
+				label: "Thinking",
+				description: model
+					? "Thinking effort for summarizer calls. \"inherit\" sends no level — the provider default, exactly as before this setting existed."
+					: "Thinking effort for summarizer calls. Pick a summarizer model first: without one, no level is sent.",
+				currentValue: thinking,
+				values: [REASONING_INHERIT, ...levels],
+			},
+			{
+				id: ROW.replyCap,
+				label: "Reply cap",
+				description: `auto = 80% of reserveTokens plus a ${formatK(DEFAULTS.thinkingHeadroom)} thinking headroom, capped by the model — reserveTokens is only known at compaction time. Read-only here.`,
+				currentValue: s.maxOutputTokens !== undefined ? String(s.maxOutputTokens) : "auto",
+			},
+			{
+				id: ROW.promptCap,
+				label: "Prompt cap",
+				description: `auto = min(${formatK(DEFAULTS.maxPromptTokens)}, 50% of the summarizer window). Read-only here.`,
+				currentValue: s.maxPromptTokens !== undefined ? String(s.maxPromptTokens) : model ? `auto · ${formatK(autoPrompt)}` : "auto",
+			},
+			{
+				id: ROW.ceiling,
+				label: "Ceiling",
+				description: "auto = min(35% of the summarizer window, 50% of the prompt cap). Read-only here.",
+				currentValue: s.summaryCeilingTokens !== undefined ? String(s.summaryCeilingTokens) : model ? `auto · ${formatK(autoCeiling)}` : "auto",
+			},
+			{
+				id: ROW.charsPerToken,
+				label: "Chars/token",
+				description: "Chars-per-token estimate for your conversation language — lower for CJK, raise for English. Read-only here.",
+				currentValue: s.charsPerToken !== undefined ? String(s.charsPerToken) : `${DEFAULTS.charsPerToken} (default)`,
+			},
+		];
+	}
+
+	private handleChange(id: string, value: string): void {
+		const next: CompactorSettings = { ...this.settings };
+		switch (id) {
+			case ROW.model: {
+				const ref = this.modelRefs.get(value);
+				if (ref === undefined) return; // submenu cancelled or unknown display
+				next.model = ref;
+				this.settings = next;
+				this.deps.save(next);
+				this.deps.notify(modelSelectionMessage(ref, this.deps.sessionLabel));
+				this.children[2] = this.buildList(ROW.model);
+				this.list = this.children[2] as SettingsList;
+				return;
+			}
+			case ROW.thinking: {
+				next.reasoning = value === REASONING_INHERIT ? undefined : value;
+				this.settings = next;
+				this.deps.save(next);
+				this.deps.notify(
+					value === REASONING_INHERIT
+						? "Thinking effort: inherit (the provider default — no level is sent)"
+						: `Thinking effort: ${value}`,
+				);
+				return;
+			}
+			default:
+				return; // read-only rows never fire onChange
+		}
+	}
+}
 // ============================================================================
-// /compact-model command — choose the summarization model
+// /compact-model command — summarizer settings (model + thinking effort)
 // ============================================================================
 
 export default function piRefineCompactExtension(pi: ExtensionAPI) {
@@ -333,7 +560,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 	);
 
 	pi.registerCommand("compact-model", {
-		description: "Choose the model used for compaction (/compact summarization)",
+		description: "Summarizer settings for compaction (/compact summarization)",
 		handler: async (_args, ctx) => {
 			const current = readSettings((m) => ctx.ui.notify(`pi-refine-compact: ${m}`, "warning"));
 			const available = ctx.modelRegistry.getAvailable().filter((m) => m.api !== VIRTUAL_MODEL_API);
@@ -348,49 +575,40 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 				}
 			}
 			const sessionLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "(no model)";
-			const mark = (ref: string | null) => (current.model === ref ? "  ← current summarizer" : "");
-			const items: string[] = [
-				`off — pi's native compaction${mark(null)}`,
-				`session — follow the chat's model (current: ${sessionLabel})${mark(SESSION_MODEL_MARKER)}`,
-			];
-			const refs: (string | null)[] = [null, SESSION_MODEL_MARKER];
-			for (const m of available) {
-				const ref = `${m.provider}/${m.id}`;
-				const ctxK = m.contextWindow > 0 ? `${Math.round(m.contextWindow / 1000)}k ctx` : "ctx ?";
-				const marker = mark(ref);
-				items.push(`${ref}   [${ctxK}]${marker}`);
-				refs.push(ref);
-			}
-			// Compact picker (filtered, like pi's own /model menu); fall back to
-			// the plain select dialog outside interactive TUI mode.
-			let chosen: string | null | undefined;
-			if (ctx.mode === "tui") {
-				const DEFAULT_REF_MARKER = "__default__";
-				const selectItems: SelectItem[] = items.map((label, i) => ({
-					value: refs[i] === null ? DEFAULT_REF_MARKER : (refs[i] as string),
-					label,
-				}));
-				chosen = await ctx.ui.custom<string | null | undefined>(
-					(_tui, theme, _keybindings, done) =>
-						new ModelPicker(selectItems, theme as unknown as PickerTheme, (value) =>
-							done(value === DEFAULT_REF_MARKER ? null : value),
-						),
-				);
-			} else {
-				const sel = await ctx.ui.select("Model for compaction summarization", items, {});
+
+			// Outside the interactive TUI there are no custom components: keep the
+			// plain model dialog, which is all the non-TUI surfaces can show.
+			if (ctx.mode !== "tui") {
+				const { labels, refs } = buildModelChoices(current, available, sessionLabel);
+				const sel = await ctx.ui.select("Model for compaction summarization", labels, {});
 				if (sel === undefined) return; // cancelled
-				const idx = items.indexOf(sel);
+				const idx = labels.indexOf(sel);
 				if (idx === -1) return;
-				chosen = refs[idx];
+				writeSettings({ ...current, model: refs[idx] ?? null });
+				ctx.ui.notify(modelSelectionMessage(refs[idx] ?? null, sessionLabel));
+				return;
 			}
-			if (chosen === undefined) return; // cancelled
-			writeSettings({ ...current, model: chosen ?? null });
-			ctx.ui.notify(
-				chosen === SESSION_MODEL_MARKER
-					? `Summarization will be performed by the session model (${sessionLabel})`
-					: chosen
-						? `Summarization will be performed by ${chosen}`
-						: "Compaction stays on pi's stock behavior (native, no refinement)",
+
+			const resolveModel = (s: CompactorSettings): CatalogModel | undefined => {
+				if (!s.model) return undefined; // native compaction
+				if (s.model === SESSION_MODEL_MARKER) return ctx.model;
+				const ref = parseModelRef(s.model);
+				return ref ? ctx.modelRegistry.find(ref.provider, ref.id) : undefined;
+			};
+
+			await ctx.ui.custom<void>((_tui, theme, _keybindings, done) =>
+				new CompactSettingsView(
+					current,
+					{
+						sessionLabel,
+						available,
+						resolveModel,
+						save: (next) => writeSettings(next),
+						notify: (message) => ctx.ui.notify(message),
+					},
+					theme as unknown as PickerTheme,
+					() => done(),
+				),
 			);
 		},
 	});
@@ -468,15 +686,23 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		// the explicit setting. Auto: 80% of reserveTokens with a 2048 floor —
 		// clamped to the headroom the chunk leaves in the summarizer's window
 		// (hard ceiling wins when even the floor does not fit).
-		const requested = (settings.reasoning === null ? "off" : (settings.reasoning ?? "low")) as ModelThinkingLevel;
-		const clamped = clampThinkingLevel(model, requested);
-		if (clamped !== requested) {
-			ctx.ui.notify(
-				`pi-refine-compact: reasoning "${requested}" is not supported by ${resolvedRef} — using "${clamped}"`,
-				"warning",
-			);
+		// Explicit thinking effort. "inherit" (the default) sends nothing at all,
+		// so a summarizer that never configured this keeps the provider default —
+		// exactly the behaviour that shipped in 0.2.1.
+		const requested = settings.reasoning && settings.reasoning !== REASONING_INHERIT
+			? (settings.reasoning as ModelThinkingLevel)
+			: undefined;
+		let reasoning: ModelThinkingLevel | undefined;
+		if (requested) {
+			const clamped = clampThinkingLevel(model, requested);
+			if (clamped !== requested) {
+				ctx.ui.notify(
+					`pi-refine-compact: reasoning "${requested}" is not supported by ${resolvedRef} — using "${clamped}"`,
+					"warning",
+				);
+			}
+			reasoning = clamped === "off" ? undefined : clamped;
 		}
-		const reasoning = clamped === "off" ? undefined : clamped;
 		const modelMaxTokens = model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY;
 		const maxTokensHardCeiling = Math.max(512, sumCtx - maxPromptTokens - 1000);
 		const visibleTokens =
@@ -523,7 +749,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 			resolvedRef,
 		maxPromptTokens,
 		maxTokens,
-		reasoning ?? "provider-default",
+			reasoning ?? (requested ? "no-level" : REASONING_INHERIT),
 			accCeiling,
 			charsPerToken,
 		].join("|");
