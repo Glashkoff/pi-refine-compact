@@ -534,6 +534,43 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 	expect(modelRow.currentValue).toContain("session");
 });
 
+test("budget rows are editable: a number is stored, auto clears it, junk is refused", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	const summarizer = makeModel("prov", "edit-model", 64000);
+	writeRawSettings({ model: "session" });
+	const { ctx } = makeCtx({ sessionId: "edit-rows", model: summarizer, available: [summarizer] });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", ctx);
+
+	const row = (id: string) => settingsListCalls.at(-1)!.items.find((i: Any) => i.id === id);
+	const change = (id: string, value: string) => settingsListCalls.at(-1)!.onChange(id, value);
+
+	// An explicit number is stored and shown as itself.
+	change("promptCap", "4096");
+	expect(readRawSettings()).toMatchObject({ model: "session", maxPromptTokens: 4096 });
+	expect(row("promptCap").currentValue).toBe("4096");
+
+	// "auto" clears the override; the row falls back to the derived value (64k window).
+	change("promptCap", "auto");
+	expect(readRawSettings()).toEqual({ model: "session" });
+	expect(row("promptCap").currentValue).toBe("auto · 32k");
+
+	// Negative and non-numeric input never reaches the file.
+	change("promptCap", "-3");
+	change("promptCap", "abc");
+	expect(readRawSettings()).toEqual({ model: "session" });
+
+	// chars-per-token is a ratio, not an integer, and thinking room accepts 0.
+	change("charsPerToken", "3.5");
+	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5 });
+	change("thinkingHeadroom", "0");
+	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5, thinkingHeadroom: 0 });
+});
+
 test("the chunk cache is scoped by thinking effort too", async () => {
 	const model = makeModel("prov", "reason-cache-model", 16000);
 	const messages = () => turns(6, "reas");

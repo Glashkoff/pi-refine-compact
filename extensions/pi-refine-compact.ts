@@ -410,6 +410,83 @@ function modelSelectionMessage(ref: string | null, sessionLabel: string): string
 	return "Compaction stays on pi's stock behavior (native, no refinement)";
 }
 
+/** Numeric rows: which setting each one edits, and how its input is validated.
+ * Token budgets are integers (0 allowed); chars-per-token is a ratio ≥ 1. */
+type NumericField = "maxPromptTokens" | "maxOutputTokens" | "summaryCeilingTokens" | "charsPerToken" | "thinkingHeadroom";
+const NUMERIC_ROWS: Partial<Record<string, { field: NumericField; kind: "int" | "ratio" }>> = {
+	[ROW.thinkingHeadroom]: { field: "thinkingHeadroom", kind: "int" },
+	[ROW.replyCap]: { field: "maxOutputTokens", kind: "int" },
+	[ROW.promptCap]: { field: "maxPromptTokens", kind: "int" },
+	[ROW.ceiling]: { field: "summaryCeilingTokens", kind: "int" },
+	[ROW.charsPerToken]: { field: "charsPerToken", kind: "ratio" },
+};
+
+/** "auto"/empty clears the override, a valid number sets one, anything else is
+ * rejected before it can reach the settings file. */
+function parseNumericInput(kind: "int" | "ratio", raw: string): number | "auto" | undefined {
+	const text = raw.trim().toLowerCase();
+	if (!text || text === "auto") return "auto";
+	const value = Number(text);
+	if (!Number.isFinite(value)) return undefined;
+	if (kind === "int") return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+	return value >= 1 ? value : undefined;
+}
+
+/** One-line editor shared by every budget row: prefilled with the explicit value
+ * (empty when on auto), Enter saves, Esc cancels, invalid input stays open. */
+class NumberSubmenu extends Container {
+	private readonly input: Input;
+	private readonly status: Text;
+	private readonly theme: PickerTheme;
+	private _focused = false;
+
+	get focused(): boolean {
+		return this._focused;
+	}
+	set focused(value: boolean) {
+		this._focused = value;
+		this.input.focused = value;
+	}
+
+	constructor(
+		label: string,
+		current: string,
+		private readonly kind: "int" | "ratio",
+		theme: PickerTheme,
+		private readonly done: (value?: string) => void,
+	) {
+		super();
+		this.theme = theme;
+		this.addChild(new Text(theme.fg("accent", label), 0, 0));
+		this.addChild(new Spacer(1));
+		this.input = new Input({ placeholder: "number — empty or auto resets to the formula" });
+		this.input.setValue(current === "auto" ? "" : current);
+		this.input.onSubmit = (value) => this.submit(value);
+		this.input.onEscape = () => this.done(undefined);
+		this.addChild(this.input);
+		this.addChild(new Spacer(1));
+		this.status = new Text(theme.fg("dim", this.hint()), 0, 0);
+		this.addChild(this.status);
+	}
+
+	private hint(): string {
+		return this.kind === "int" ? "  enter save · esc cancel · integer ≥ 0, or auto" : "  enter save · esc cancel · number ≥ 1, or auto";
+	}
+
+	private submit(raw: string): void {
+		const parsed = parseNumericInput(this.kind, raw);
+		if (parsed === undefined) {
+			this.status.setText(this.theme.fg("warning", `  not a valid ${this.kind === "int" ? "integer ≥ 0" : "number ≥ 1"} — edit and press enter, or esc`));
+			return;
+		}
+		this.done(parsed === "auto" ? "auto" : String(parsed));
+	}
+
+	handleInput(data: string): void {
+		this.input.handleInput(data);
+	}
+}
+
 interface SettingsViewDeps {
 	sessionLabel: string;
 	available: CatalogModel[];
@@ -511,39 +588,43 @@ class CompactSettingsView extends Container {
 				currentValue: thinking,
 				values: [REASONING_INHERIT, ...levels],
 			},
-			{
-				id: ROW.thinkingHeadroom,
-				label: "Thinking room",
-				description: `Thinking and the visible summary share the reply cap. auto follows the chosen level (minimal ~1k … max ~32k, from pi's own estimates) and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis while no level is sent. Read-only here.`,
-				currentValue: s.thinkingHeadroom !== undefined
-					? String(s.thinkingHeadroom)
-					: `auto · ${formatK(autoHeadroom)}`,
-			},
-			{
-				id: ROW.replyCap,
-				label: "Reply cap",
-				description: "auto = 80% of reserveTokens plus the thinking room, capped by the model — reserveTokens is only known at compaction time. Read-only here.",
-				currentValue: s.maxOutputTokens !== undefined ? String(s.maxOutputTokens) : "auto",
-			},
-			{
-				id: ROW.promptCap,
-				label: "Prompt cap",
-				description: `auto = min(${formatK(DEFAULTS.maxPromptTokens)}, 50% of the summarizer window). Read-only here.`,
-				currentValue: s.maxPromptTokens !== undefined ? String(s.maxPromptTokens) : model ? `auto · ${formatK(autoPrompt)}` : "auto",
-			},
-			{
-				id: ROW.ceiling,
-				label: "Ceiling",
-				description: "auto = min(35% of the summarizer window, 50% of the prompt cap). Read-only here.",
-				currentValue: s.summaryCeilingTokens !== undefined ? String(s.summaryCeilingTokens) : model ? `auto · ${formatK(autoCeiling)}` : "auto",
-			},
-			{
-				id: ROW.charsPerToken,
-				label: "Chars/token",
-				description: "Chars-per-token estimate for your conversation language — lower for CJK, raise for English. Read-only here.",
-				currentValue: s.charsPerToken !== undefined ? String(s.charsPerToken) : `${DEFAULTS.charsPerToken} (default)`,
-			},
+			// Budget rows: Enter opens the shared numeric editor; "auto" clears the
+			// override, so the displayed value falls back to the derived formula.
+			this.numericRow(ROW.thinkingHeadroom, "Thinking room",
+				`Thinking and the visible summary share the reply cap. auto follows the chosen level (minimal ~1k … max ~32k, from pi's own estimates) and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis while no level is sent.`,
+				s.thinkingHeadroom !== undefined ? String(s.thinkingHeadroom) : `auto · ${formatK(autoHeadroom)}`),
+			this.numericRow(ROW.replyCap, "Reply cap",
+				"auto = 80% of reserveTokens plus the thinking room, capped by the model — reserveTokens is only known at compaction time. An explicit value is used as-is, with no thinking room on top.",
+				s.maxOutputTokens !== undefined ? String(s.maxOutputTokens) : "auto"),
+			this.numericRow(ROW.promptCap, "Prompt cap",
+				`auto = min(${formatK(DEFAULTS.maxPromptTokens)}, 50% of the summarizer window).`,
+				s.maxPromptTokens !== undefined ? String(s.maxPromptTokens) : model ? `auto · ${formatK(autoPrompt)}` : "auto"),
+			this.numericRow(ROW.ceiling, "Ceiling",
+				"auto = min(35% of the summarizer window, 50% of the prompt cap).",
+				s.summaryCeilingTokens !== undefined ? String(s.summaryCeilingTokens) : model ? `auto · ${formatK(autoCeiling)}` : "auto"),
+			this.numericRow(ROW.charsPerToken, "Chars/token",
+				"Chars-per-token estimate for your conversation language — lower for CJK, raise for English.",
+				s.charsPerToken !== undefined ? String(s.charsPerToken) : `${DEFAULTS.charsPerToken} (default)`),
 		];
+	}
+
+	/** A budget row plus the editor it opens on Enter. */
+	private numericRow(id: string, label: string, description: string, currentValue: string): SettingItem {
+		const spec = NUMERIC_ROWS[id]!;
+		return {
+			id,
+			label,
+			description,
+			currentValue,
+			submenu: (_current, done) =>
+				new NumberSubmenu(
+					label,
+					this.settings[spec.field] !== undefined ? String(this.settings[spec.field]) : "auto",
+					spec.kind,
+					this.theme,
+					(value) => done(value),
+				),
+		};
 	}
 
 	private handleChange(id: string, value: string): void {
@@ -556,8 +637,7 @@ class CompactSettingsView extends Container {
 				this.settings = next;
 				this.deps.save(next);
 				this.deps.notify(modelSelectionMessage(ref, this.deps.sessionLabel));
-				this.children[2] = this.buildList(ROW.model);
-				this.list = this.children[2] as SettingsList;
+				this.reload(id);
 				return;
 			}
 			case ROW.thinking: {
@@ -569,11 +649,33 @@ class CompactSettingsView extends Container {
 						? "Thinking effort: inherit (the provider default — no level is sent)"
 						: `Thinking effort: ${value}`,
 				);
+				this.reload(id);
 				return;
 			}
-			default:
-				return; // read-only rows never fire onChange
+			default: {
+				const spec = NUMERIC_ROWS[id];
+				if (!spec) return;
+				const parsed = parseNumericInput(spec.kind, value);
+				if (parsed === undefined) return; // the editor rejects, this is the backstop
+				if (parsed === "auto") delete next[spec.field];
+				else next[spec.field] = parsed;
+				this.settings = next;
+				this.deps.save(next);
+				this.deps.notify(parsed === "auto" ? `${spec.field}: auto (formula)` : `${spec.field}: ${parsed}`);
+				this.reload(id);
+				return;
+			}
 		}
+	}
+
+	/** Rows carry derived values (auto caps, offered thinking levels) that depend on
+	 * the settings they edit, so a change rebuilds them. Rebuilding from inside the
+	 * list's own input handling is safe: the discarded instance finishes closing its
+	 * submenu, and every later key reaches `handleInput` above, i.e. the new list. */
+	private reload(selectId: string): void {
+		const list = this.buildList(selectId);
+		this.children[2] = list;
+		this.list = list;
 	}
 }
 // ============================================================================
