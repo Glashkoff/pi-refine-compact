@@ -604,3 +604,39 @@ test("a model change never writes an inherit reasoning key into the file", async
 
 	expect(readRawSettings()).toEqual({ model: "prov/summarizer" });
 });
+
+test("usage is split: accepted replies stay separate from discarded ones", async () => {
+	const model = makeModel("prov", "usage-model", 16000);
+	writeRawSettings({ model: "session" });
+	const { ctx } = makeCtx({ sessionId: "usage-split", model, available: [model] });
+
+	const usage = (input: number, output: number) => ({
+		input,
+		output,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: input + output,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	});
+	let call = 0;
+	(ctx.modelRegistry as Any).complete = async () => {
+		call++;
+		// The first reply is paid for and thrown away (length cap → split);
+		// the two halves produce the text that survives.
+		return call === 1
+			? { content: [{ type: "text", text: "## Goal\ncut" }], stopReason: "length", usage: usage(1000, 8) }
+			: { content: [{ type: "text", text: "## Goal\nhalf" }], stopReason: "stop", usage: usage(600, 100) };
+	};
+
+	const result = await compactHandler(makeEvent(turns(6, "usage-split")), ctx);
+	const budgets = result.compaction.details;
+
+	expect(call).toBe(3); // one discarded reply, two accepted halves
+	expect(budgets.usageDiscarded.input).toBe(1000);
+	expect(budgets.usageDiscarded.output).toBe(8);
+	expect(budgets.usageAccepted.input).toBe(1200);
+	expect(budgets.usageAccepted.output).toBe(200);
+	// The reported total is the money truth: accepted + discarded.
+	expect(result.compaction.usage.input).toBe(2200);
+	expect(result.compaction.usage.output).toBe(208);
+});

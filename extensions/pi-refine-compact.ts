@@ -925,7 +925,15 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		};
 
 		let acc = previousSummary ?? "";
-		const usageParts: UsageLike[] = [];
+		// Two buckets, one rule: a reply that produced text is "accepted", anything
+		// else that still reported usage (length caps, provider errors) is
+		// "discarded" — it was paid for and then split, shrunk or retried away.
+		const usageAccepted: UsageLike[] = [];
+		const usageDiscarded: UsageLike[] = [];
+		const recordUsage = (response: unknown, accepted: boolean): void => {
+			const u = (response as { usage?: UsageLike }).usage;
+			if (u) (accepted ? usageAccepted : usageDiscarded).push(u);
+		};
 		let retrySplits = 0;
 		let shrinkCount = 0;
 		let cacheHits = 0;
@@ -988,25 +996,26 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 				// killing the whole compaction run.
 				if (stop === "aborted") {
 					if (signal?.aborted) throw new Error("Compaction cancelled");
+					recordUsage(response, false);
 					lastErr = "reply aborted by provider";
 				} else if (stop === "error") {
 					lastErr = (response as { errorMessage?: string }).errorMessage ?? "LLM error";
+					recordUsage(response, false);
 					// A deterministic provider limit (quota/billing) will not heal on
 					// retry — fail fast instead of burning the remaining attempts.
 					if (NON_RETRYABLE_ERROR_PATTERN.test(lastErr)) {
 						throw new Error(`pi-refine-compact: ${label}: ${lastErr}`);
 					}
 				} else if (stop === "length") {
-					const u = (response as { usage?: UsageLike }).usage;
-					if (u) usageParts.push(u);
+					recordUsage(response, false);
 					throw new LengthCapError(label);
 				} else {
 					const text = extractText(response);
 					if (text) {
-						const u = (response as { usage?: UsageLike }).usage;
-						if (u) usageParts.push(u);
+						recordUsage(response, true);
 						return text;
 					}
+					recordUsage(response, false);
 					lastErr = "empty summary";
 				}
 				// Transient failure: more attempts left → notify and back off.
@@ -1193,7 +1202,9 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 				summary,
 				firstKeptEntryId,
 				tokensBefore,
-				usage: combineUsage(usageParts),
+				// pi adds this to the session's usage totals, so it is the money truth:
+				// accepted + discarded (retries and length-capped replies were paid for).
+				usage: combineUsage([...usageAccepted, ...usageDiscarded]),
 				details: {
 					readFiles,
 					modifiedFiles,
@@ -1202,6 +1213,9 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 					retrySplits,
 					shrinkCount,
 					cacheHits,
+					// Two independent numbers behind the single total above.
+					usageAccepted: combineUsage(usageAccepted),
+					usageDiscarded: combineUsage(usageDiscarded),
 					budgets: {
 						maxPromptTokens,
 						// The request cap carries the visible budget plus the thinking
