@@ -76,6 +76,7 @@ interface CompactorSettings {
 	maxPromptTokens?: number;
 	maxOutputTokens?: number;
 	summaryCeilingTokens?: number;
+	thinkingHeadroom?: number;
 	charsPerToken?: number;
 	reasoning?: string | null;
 }
@@ -91,8 +92,21 @@ const DEFAULTS = {
 	summaryCeilingFraction: 0.35,
 	/** Auto chars-per-token (see approxTokensOfChars). */
 	charsPerToken: 3,
-	/** Thinking headroom added to the auto reply cap. */
+	/** Thinking headroom added to the auto reply cap when no level is sent
+	 * ("inherit"): the provider may think on its own, and by an unknown amount. */
 	thinkingHeadroom: 8192,
+	/** Per-level allowance, mirroring the estimates pi prints for thinking levels
+	 * in its own settings selector. Thinking shares maxTokens with the visible
+	 * summary, so this is the room reserved before the reply starts. */
+	thinkingHeadroomByLevel: {
+		off: 0,
+		minimal: 1024,
+		low: 2048,
+		medium: 8192,
+		high: 16384,
+		xhigh: 32768,
+		max: 32768,
+	} satisfies Record<ModelThinkingLevel, number>,
 	/** Retries per summarizer call — pi's default retry policy, mirrored here
 	 * because modelRegistry.complete bypasses the session-level retry wrapper
 	 * (baseDelayMs 1000, exponential backoff, capped at retryMaxDelayMs). */
@@ -126,7 +140,7 @@ function parseSettings(raw: unknown, warn: (msg: string) => void): CompactorSett
 	const modelInvalid = r.model !== undefined && r.model !== null && !out.model;
 	if (modelInvalid) warn(`model: expected non-empty string — ignoring (native: pi's stock compaction)`);
 
-	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens"] as const) {
+	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens", "thinkingHeadroom"] as const) {
 		const parsed = optNonNegInt(r[key]);
 		if (r[key] !== undefined && parsed === undefined) warn(`${key}: expected a non-negative integer — ignoring (auto)`);
 		if (parsed !== undefined) out[key] = parsed;
@@ -170,7 +184,7 @@ function writeSettings(s: CompactorSettings): void {
 	// "session" is stored verbatim (never rewritten to a concrete ref); auto
 	// fields stay absent — the file contains only explicit overrides.
 	const out: Record<string, unknown> = { model: s.model };
-	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens"] as const) {
+	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens", "thinkingHeadroom"] as const) {
 		if (s[key] !== undefined) out[key] = s[key];
 	}
 	if (s.charsPerToken !== undefined) out.charsPerToken = s.charsPerToken;
@@ -344,6 +358,7 @@ type CatalogModel = Parameters<typeof getSupportedThinkingLevels>[0];
 const ROW = {
 	model: "model",
 	thinking: "thinking",
+	thinkingHeadroom: "thinkingHeadroom",
 	replyCap: "replyCap",
 	promptCap: "promptCap",
 	ceiling: "ceiling",
@@ -469,6 +484,10 @@ class CompactSettingsView extends Container {
 			? getSupportedThinkingLevels(model).filter((level) => level !== "off")
 			: [];
 		const thinking = s.reasoning ?? REASONING_INHERIT;
+		// What the headroom would be for the level currently chosen (the row shows
+		// the derived number, not the constant), or the inherit basis when none is.
+		const level = s.reasoning && s.reasoning !== REASONING_INHERIT ? (s.reasoning as ModelThinkingLevel) : undefined;
+		const autoHeadroom = level ? DEFAULTS.thinkingHeadroomByLevel[level] : DEFAULTS.thinkingHeadroom;
 
 		this.items = [
 			{
@@ -493,9 +512,17 @@ class CompactSettingsView extends Container {
 				values: [REASONING_INHERIT, ...levels],
 			},
 			{
+				id: ROW.thinkingHeadroom,
+				label: "Thinking room",
+				description: `Thinking and the visible summary share the reply cap. auto follows the chosen level (minimal ~1k … max ~32k, from pi's own estimates) and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis while no level is sent. Read-only here.`,
+				currentValue: s.thinkingHeadroom !== undefined
+					? String(s.thinkingHeadroom)
+					: `auto · ${formatK(autoHeadroom)}`,
+			},
+			{
 				id: ROW.replyCap,
 				label: "Reply cap",
-				description: `auto = 80% of reserveTokens plus a ${formatK(DEFAULTS.thinkingHeadroom)} thinking headroom, capped by the model — reserveTokens is only known at compaction time. Read-only here.`,
+				description: "auto = 80% of reserveTokens plus the thinking room, capped by the model — reserveTokens is only known at compaction time. Read-only here.",
 				currentValue: s.maxOutputTokens !== undefined ? String(s.maxOutputTokens) : "auto",
 			},
 			{
@@ -712,12 +739,26 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 			(maxTokensHardCeiling < DEFAULTS.maxOutputTokensFloor
 				? maxTokensHardCeiling
 				: Math.min(maxTokensHardCeiling, Math.max(DEFAULTS.maxOutputTokensFloor, Math.floor(reserveTokens * 0.8))));
+		// Thinking shares maxTokens with the visible summary, so the reply cap has to
+		// carry both. The allowance follows the level actually sent (a clamped level
+		// counts, not the requested one); "inherit" sends nothing, so it keeps the
+		// base hedge for whatever the provider does on its own. An explicit
+		// thinkingHeadroom overrides either default without a floor — 0 is a choice.
+		const headroom = settings.thinkingHeadroom ?? (reasoning ? DEFAULTS.thinkingHeadroomByLevel[reasoning] : DEFAULTS.thinkingHeadroom);
 		const maxTokens =
 			settings.maxOutputTokens ??
-			Math.min(maxTokensHardCeiling, modelMaxTokens, visibleTokens + DEFAULTS.thinkingHeadroom);
+			Math.min(maxTokensHardCeiling, modelMaxTokens, visibleTokens + headroom);
 		if (settings.maxOutputTokens !== undefined && settings.maxOutputTokens > maxTokensHardCeiling) {
 			ctx.ui.notify(
 				`pi-refine-compact: maxOutputTokens (${settings.maxOutputTokens}) exceeds the model's free headroom (~${maxTokensHardCeiling}) — the provider may reject the request`,
+				"warning",
+			);
+		}
+		if (settings.maxOutputTokens !== undefined && reasoning) {
+			// The explicit cap is used as-is (see README): say so instead of silently
+			// leaving thinking to eat into the reply the user sized themselves.
+			ctx.ui.notify(
+				`pi-refine-compact: explicit maxOutputTokens (${settings.maxOutputTokens}) is used as-is — no ${headroom}-token thinking headroom is added for reasoning "${reasoning}"`,
 				"warning",
 			);
 		}
@@ -1059,7 +1100,17 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 					retrySplits,
 					shrinkCount,
 					cacheHits,
-					budgets: { maxPromptTokens, maxOutputTokens: maxTokens, summaryCeilingTokens: accCeiling, charsPerToken },
+					budgets: {
+						maxPromptTokens,
+						// The request cap carries the visible budget plus the thinking
+						// allowance; visibleOutputTokens is what the summary itself may use.
+						maxOutputTokens: maxTokens,
+						visibleOutputTokens: visibleTokens,
+						thinkingHeadroom: headroom,
+						reasoning: reasoning ?? REASONING_INHERIT,
+						summaryCeilingTokens: accCeiling,
+						charsPerToken,
+					},
 				},
 			},
 		};

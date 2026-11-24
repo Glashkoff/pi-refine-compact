@@ -410,7 +410,7 @@ test("requested maxTokens covers the visible budget plus thinking headroom", asy
 	expect(smallCtx.completeCalls.every((c: Any) => c.options?.maxTokens === 3000)).toBe(true);
 
 	// Large model: visible 0.8 x 16384 = 13107 plus headroom 8192, under headroom and model caps.
-	const big = { provider: "prov", id: "big-model", api: "test-api", contextWindow: 1048576, maxTokens: 131072 };
+	const big = { provider: "prov", id: "big-model", api: "test-api", contextWindow: 1048576, maxTokens: 131072, reasoning: true };
 	const bigEvent = makeEvent(turns(4, "capbig"));
 	bigEvent.preparation.settings = { reserveTokens: 16384 };
 	writeRawSettings({ model: "session" });
@@ -418,6 +418,61 @@ test("requested maxTokens covers the visible budget plus thinking headroom", asy
 	await compactHandler(bigEvent, bigCtx.ctx);
 	expect(bigCtx.completeCalls.length).toBeGreaterThan(0);
 	expect(bigCtx.completeCalls.every((c: Any) => c.options?.maxTokens === 13107 + 8192)).toBe(true);
+});
+
+test("the thinking headroom follows the level, and a setting overrides it", async () => {
+	const big = { provider: "prov", id: "big-model", api: "test-api", contextWindow: 1048576, maxTokens: 131072, reasoning: true };
+	const run = async (settings: Any, sessionId: string) => {
+		writeRawSettings({ model: "session", ...settings });
+		const event = makeEvent(turns(4, `hr-${sessionId}`));
+		event.preparation.settings = { reserveTokens: 16384 };
+		const { ctx, completeCalls, notifications } = makeCtx({ sessionId, model: big });
+		await compactHandler(event, ctx);
+		return { maxTokens: completeCalls[0]?.options?.maxTokens, notifications };
+	};
+	const visible = 13107; // 0.8 x reserveTokens(16384)
+
+	// No level sent: the inherit basis (8192) keeps covering an unknown default.
+	expect((await run({}, "hr-inherit")).maxTokens).toBe(visible + 8192);
+	// high: pi's own estimate for the level (16384).
+	expect((await run({ reasoning: "high" }, "hr-high")).maxTokens).toBe(visible + 16384);
+	// xhigh needs an explicit level map: clamped down to high, and the allowance
+	// follows the level actually sent, not the one that was asked for.
+	expect((await run({ reasoning: "xhigh" }, "hr-xhigh")).maxTokens).toBe(visible + 16384);
+	// An explicit number overrides any level default, with no floor applied.
+	expect((await run({ reasoning: "low", thinkingHeadroom: 4096 }, "hr-set")).maxTokens).toBe(visible + 4096);
+	expect((await run({ thinkingHeadroom: 0 }, "hr-zero")).maxTokens).toBe(visible);
+});
+
+test("an explicit maxOutputTokens keeps no thinking headroom, and says so", async () => {
+	const big = { provider: "prov", id: "big-model", api: "test-api", contextWindow: 1048576, maxTokens: 131072, reasoning: true };
+	writeRawSettings({ model: "session", reasoning: "low", maxOutputTokens: 8192 });
+	const event = makeEvent(turns(4, "explicit-cap"));
+	event.preparation.settings = { reserveTokens: 16384 };
+	const { ctx, completeCalls, notifications } = makeCtx({ sessionId: "explicit-cap", model: big });
+
+	await compactHandler(event, ctx);
+
+	expect(completeCalls.length).toBeGreaterThan(0);
+	expect(completeCalls.every((c: Any) => c.options?.maxTokens === 8192)).toBe(true);
+	expect(notifications.some((n) => n.level === "warning" && n.message.includes("used as-is"))).toBe(true);
+});
+
+test("details.budgets reports the visible budget, the headroom and the level", async () => {
+	const big = { provider: "prov", id: "big-model", api: "test-api", contextWindow: 1048576, maxTokens: 131072, reasoning: true };
+	writeRawSettings({ model: "session", reasoning: "medium" });
+	const event = makeEvent(turns(4, "budget-details"));
+	event.preparation.settings = { reserveTokens: 16384 };
+	const { ctx } = makeCtx({ sessionId: "budget-details", model: big });
+
+	const result = await compactHandler(event, ctx);
+
+	expect(result.compaction.details.budgets).toMatchObject({
+		maxOutputTokens: 13107 + 8192,
+		visibleOutputTokens: 13107,
+		thinkingHeadroom: 8192,
+		reasoning: "medium",
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -443,7 +498,15 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 	const call = settingsListCalls.at(-1);
 	expect(call).toBeDefined();
 	const items = call!.items;
-	expect(items.map((i: Any) => i.id)).toEqual(["model", "thinking", "replyCap", "promptCap", "ceiling", "charsPerToken"]);
+	expect(items.map((i: Any) => i.id)).toEqual([
+		"model",
+		"thinking",
+		"thinkingHeadroom",
+		"replyCap",
+		"promptCap",
+		"ceiling",
+		"charsPerToken",
+	]);
 
 	// Session mode + a 64k summarizer: the auto prompt cap saturates at 32000.
 	const byId = (id: string) => items.find((i: Any) => i.id === id);

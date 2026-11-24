@@ -43,7 +43,9 @@ reserveTokens     = preparation.settings.reserveTokens (default 16384)
 safetyBudget      = clamp(sumCtx − reserveTokens, ·0.75)  into [8000, 50000]
 maxPromptTokens   = min(32000, 0.5 × sumCtx)        # cap on ONE request
 hardCeiling       = max(512, sumCtx − maxPromptTokens − 1000)
-maxOutputTokens   = hardCeiling < 2048 ? hardCeiling : min(hardCeiling, max(2048, 0.8 × reserveTokens))
+maxOutputTokens   = min(hardCeiling, model.maxTokens, visible + thinkingRoom)
+visible           = hardCeiling < 2048 ? hardCeiling : min(hardCeiling, max(2048, 0.8 × reserveTokens))
+thinkingRoom      = thinkingHeadroom ?? byLevel[sent level] ?? 8192 (inherit)
 maxPromptTokens   = min(0.5 × sumCtx, 32k; grows with the window for large KNOWN sumCtx)
 accCeiling        = min(0.35 × sumCtx, 0.5 × maxPromptTokens, 0.6 × maxTokens)
 chunkBudget       ≤ maxPromptTokens − headroom (chunking respects the prompt cap)
