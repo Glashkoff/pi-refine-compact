@@ -174,7 +174,9 @@ function writeSettings(s: CompactorSettings): void {
 		if (s[key] !== undefined) out[key] = s[key];
 	}
 	if (s.charsPerToken !== undefined) out.charsPerToken = s.charsPerToken;
-	if (s.reasoning !== undefined) out.reasoning = s.reasoning;
+	// "inherit" is the absence of a choice: writing it would put a key in the file
+	// that the user never picked (a model change would do it on every run).
+	if (s.reasoning !== undefined && s.reasoning !== REASONING_INHERIT) out.reasoning = s.reasoning;
 	writeFileSync(settingsPath(), `${JSON.stringify(out, null, 2)}\n`, "utf-8");
 }
 
@@ -747,8 +749,8 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		const cacheScope = [
 			ctx.sessionManager.getSessionId(),
 			resolvedRef,
-		maxPromptTokens,
-		maxTokens,
+			maxPromptTokens,
+			maxTokens,
 			reasoning ?? (requested ? "no-level" : REASONING_INHERIT),
 			accCeiling,
 			charsPerToken,

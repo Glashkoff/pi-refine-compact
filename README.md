@@ -30,6 +30,7 @@ That's it. `off` (the default) — or a disabled extension — leaves pi's stock
 - The model's own context window, when known, drives chunking; unknown windows fall back to 32k.
 - If the selected model disappears from the registry, a warning is shown and stock compaction proceeds for that session. `session` mode falls back to native the same way when the chat has no model (one info line, no nag), and warns when it is a virtual (router-only) entry, which cannot complete a request — the extension does no virtual routing.
 - `~` marks estimates: chars are converted to tokens by a rough `charsPerToken` ratio (±10–20% for prose).
+- The budget rows in the settings list are **display-only** for now — Enter does nothing there. They print what is in effect and where it comes from (`auto · 32k` = derived, a bare number = set explicitly, `3 (default)` = built in); change them in the settings file until editing lands in the list.
 - Extensions run with full system access — review the source before installing (it's one file: `extensions/pi-refine-compact.ts`; the only network calls it makes are the summarizer LLM requests you configure).
 
 ## Settings

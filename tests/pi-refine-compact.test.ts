@@ -470,3 +470,37 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 	const modelRow = settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "model");
 	expect(modelRow.currentValue).toContain("session");
 });
+
+test("the chunk cache is scoped by thinking effort too", async () => {
+	const model = makeModel("prov", "reason-cache-model", 16000);
+	const messages = () => turns(6, "reas");
+	const run = async (reasoning?: string) => {
+		writeRawSettings(reasoning ? { model: "session", reasoning } : { model: "session" });
+		// Same session id, model and budgets on every run — only the effort differs.
+		const { ctx, completeCalls } = makeCtx({ sessionId: "cache-reasoning", model });
+		const result = await compactHandler(makeEvent(messages()), ctx);
+		return { calls: completeCalls.length, cacheHits: result.compaction.details.cacheHits };
+	};
+
+	expect((await run("low")).calls).toBeGreaterThan(0);
+	// Identical scope: the second run is served from the cache.
+	const cached = await run("low");
+	expect(cached.calls).toBe(0);
+	expect(cached.cacheHits).toBeGreaterThan(0);
+	// A different effort is a different scope: recomputed, not reused.
+	expect((await run("medium")).calls).toBeGreaterThan(0);
+});
+
+test("a model change never writes an inherit reasoning key into the file", async () => {
+	// "off" is normalized to inherit on read; writing it back would materialize a
+	// key the user never chose, on the most common action (picking a model).
+	writeRawSettings({ model: "session", reasoning: "off" });
+	const available = [makeModel("prov", "summarizer", 8000)];
+	const { ctx } = makeCtx({ sessionId: "write-inherit", model: makeModel("chat", "main"), available });
+	(ctx.ui as Any).select = async (_title: string, items: string[]) =>
+		items.find((item: string) => item.startsWith("prov/summarizer"));
+
+	await command.handler("", ctx);
+
+	expect(readRawSettings()).toEqual({ model: "prov/summarizer" });
+});
