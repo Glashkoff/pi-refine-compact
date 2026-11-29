@@ -871,11 +871,15 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		}
 		// C2: when the accumulated summary outgrows this ceiling, the checkpoint
 		// itself is compressed. Auto: 35% of the summarizer's context, bounded by
-		// the prompt cap AND by the reply budget (maxTokens): an update reply must
-		// PRESERVE the accumulated summary, so a reply longer than maxTokens would
-		// deterministically hit stop:"length" — it cannot be fixed by splitting the
-		// chunk (the summary does not shrink). The reply fraction (60% of
-		// maxTokens) leaves room for the new chunk's additions inside the same
+		// the prompt cap AND by the visible reply budget (visibleTokens): an update
+		// reply must PRESERVE the accumulated summary, so a reply longer than what
+		// the model can actually write would deterministically hit stop:"length" —
+		// it cannot be fixed by splitting the chunk (the summary does not shrink).
+		// visibleTokens excludes the thinking allowance: thinking shares maxTokens
+		// with the text but produces none, so measuring the summary against
+		// maxTokens would permit a summary the reply cannot carry (e.g. 17695 vs a
+		// visible budget of 13107 at thinking "high"). The reply fraction (60% of
+		// visibleTokens) leaves room for the new chunk's additions inside the same
 		// reply; THIS FRACTION IS SHARED with compressAccToBudget below — a
 		// deliberate single knob, do not diverge. E.g. a 1M-ctx summarizer
 		// previously yielded accCeiling 16000 > maxTokens 13107 — guaranteed caps.
@@ -883,7 +887,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		const accCeiling = settings.summaryCeilingTokens ?? Math.min(
 			Math.floor(sumCtx * DEFAULTS.summaryCeilingFraction),
 			Math.floor(maxPromptTokens * 0.5),
-			Math.floor(maxTokens * accReplyFraction),
+			Math.floor(visibleTokens * accReplyFraction),
 		);
 		// Chars-per-token estimate for this conversation's language (see
 		// approxTokensOfChars). Default 3: tuned for Cyrillic prose + JSON wrappers.
@@ -1132,13 +1136,14 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		/** Shrink the running summary so an update reply fits into maxTokens:
-		 * target = 60% of maxTokens. Non-fatal — returns the input unchanged on
+		/** Shrink the running summary so an update reply fits into the visible
+		 * reply budget: target = 60% of visibleTokens (the thinking allowance is
+		 * not text). Non-fatal — returns the input unchanged on
 		 * failure so the caller can decide. */
 		async function compressAccToBudget(accText: string): Promise<string> {
 			if (!accText) return accText;
 			const accTokens = approxTokensOfChars(accText.length, charsPerToken);
-			const target = Math.floor(maxTokens * accReplyFraction);
+			const target = Math.floor(visibleTokens * accReplyFraction);
 			if (accTokens <= target) return accText;
 			const key = `S|${cacheScope}|${fnv1a(accText)}`;
 			const cached = chunkCache.get(key);

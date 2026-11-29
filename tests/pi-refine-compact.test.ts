@@ -460,19 +460,34 @@ test("an explicit maxOutputTokens keeps no thinking headroom, and says so", asyn
 
 test("details.budgets reports the visible budget, the headroom and the level", async () => {
 	const big = { provider: "prov", id: "big-model", api: "test-api", contextWindow: 1048576, maxTokens: 131072, reasoning: true };
-	writeRawSettings({ model: "session", reasoning: "medium" });
-	const event = makeEvent(turns(4, "budget-details"));
-	event.preparation.settings = { reserveTokens: 16384 };
-	const { ctx } = makeCtx({ sessionId: "budget-details", model: big });
+	const run = async (settings: Any, sessionId: string) => {
+		writeRawSettings({ model: "session", ...settings });
+		const event = makeEvent(turns(4, `budget-${sessionId}`));
+		event.preparation.settings = { reserveTokens: 16384 };
+		const { ctx } = makeCtx({ sessionId: `budget-${sessionId}`, model: big });
+		const result = await compactHandler(event, ctx);
+		return result.compaction.details.budgets;
+	};
 
-	const result = await compactHandler(event, ctx);
-
-	expect(result.compaction.details.budgets).toMatchObject({
+	expect(await run({ reasoning: "medium" }, "medium")).toMatchObject({
 		maxOutputTokens: 13107 + 8192,
 		visibleOutputTokens: 13107,
 		thinkingHeadroom: 8192,
 		reasoning: "medium",
+		// The summary ceiling is a fraction of what the model can WRITE, so the
+		// thinking allowance must not raise it: 0.6 x 13107, at every level.
+		summaryCeilingTokens: 7864,
 	});
+	// high carries 16384 thinking tokens, but they are not text: the ceiling
+	// stays 7864 instead of growing to 0.6 x (13107 + 16384) = 17695.
+	const high = await run({ reasoning: "high" }, "high");
+	expect(high.maxOutputTokens).toBe(13107 + 16384);
+	expect(high.visibleOutputTokens).toBe(13107);
+	expect(high.summaryCeilingTokens).toBe(7864);
+	// An explicit reply cap has no headroom, so visible and request caps agree.
+	const explicit = await run({ reasoning: "high", maxOutputTokens: 8192 }, "explicit");
+	expect(explicit.maxOutputTokens).toBe(8192);
+	expect(explicit.summaryCeilingTokens).toBe(4915); // floor(0.6 x 8192)
 });
 
 // ---------------------------------------------------------------------------
