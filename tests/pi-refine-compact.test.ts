@@ -42,14 +42,64 @@ mock.module("@earendil-works/pi-tui", () => ({
 			this.children = [];
 		}
 		invalidate(): void {}
-		render(): string[] {
-			return [];
+		render(width: number): string[] {
+			return this.children.flatMap((child: Any) => child.render?.(width) ?? []);
 		}
 	},
-	Text: class {},
-	Spacer: class {},
+	// A Text that keeps its string: enough to see a picker's title and hint line.
+	Text: class {
+		private text: string;
+		constructor(text: string) {
+			this.text = text;
+		}
+		invalidate(): void {}
+		render(): string[] {
+			return [this.text];
+		}
+	},
+	Spacer: class {
+		invalidate(): void {}
+		render(): string[] {
+			return [""];
+		}
+	},
 	Input: class {},
-	SelectList: class {},
+	// A SelectList faithful to the documented API surface the extension uses:
+	// items, a selection index, Enter/Esc, and one rendered line per entry. Enough
+	// to drive a picker from a test without pi-tui's renderer.
+	SelectList: class {
+		items: Any[];
+		selectedIndex = 0;
+		onSelect?: (item: Any) => void;
+		onCancel?: () => void;
+		constructor(items: Any[], _maxVisible: number, _theme: Any) {
+			this.items = items;
+		}
+		setSelectedIndex(index: number): void {
+			this.selectedIndex = index;
+		}
+		getSelectedItem(): Any {
+			return this.items[this.selectedIndex];
+		}
+		invalidate(): void {}
+		render(_width: number): string[] {
+			return this.items.map((item: Any, i: number) =>
+				`${i === this.selectedIndex ? "› " : "  "}${item.label}${item.description ? `  ${item.description}` : ""}`);
+		}
+		handleInput(data: string): void {
+			if (data === "\r" || data === "\n") {
+				const item = this.items[this.selectedIndex];
+				if (item) this.onSelect?.(item);
+				return;
+			}
+			if (data === "\u001b") {
+				this.onCancel?.();
+				return;
+			}
+			if (data === "\u001b[B") this.selectedIndex = Math.min(this.items.length - 1, this.selectedIndex + 1);
+			if (data === "\u001b[A") this.selectedIndex = Math.max(0, this.selectedIndex - 1);
+		}
+	},
 	fuzzyFilter: () => [],
 	getKeybindings: () => ({}),
 	SettingsList: class {
@@ -503,15 +553,16 @@ test("a stored level the chosen model cannot run is flagged where the model is p
 
 	const items = () => settingsListCalls.at(-1)!.items;
 	const row = (id: string) => items().find((i: Any) => i.id === id);
-	// The stored level is shown, not hidden, and the reserve row says it belongs to it.
+	// The stored level stays visible and selectable, and the row says what the model's
+	// definition declares instead of leaving the substitution to the description.
 	expect(row("thinkingHeadroom").label).toBe("Thinking room (xhigh)");
-	expect(row("thinkingHeadroom").description).toContain("not supported by this model");
-	// SettingsList displays a selection by value, so the stored level must be listed.
-	expect(row("thinking").values).toContain("xhigh");
+	expect(row("thinking").currentValue).toBe("xhigh · not declared");
+	// The picker keeps the undeclared level, so the row can still show the selection.
+	expect(row("thinking").values).toBeUndefined();
 
-	// Choosing a model that cannot run the stored level says so immediately.
+	// Choosing a model whose definition omits the stored level says so immediately.
 	settingsListCalls.at(-1)!.onChange("model", "prov/plain-levels   [64k ctx]");
-	expect(notifications.some((n) => n.message.includes('thinking "xhigh" isn\'t supported by prov/plain-levels'))).toBe(true);
+	expect(notifications.some((n) => n.message.includes('thinking "xhigh" isn\'t declared in prov/plain-levels\'s model definition'))).toBe(true);
 	// The file keeps the choice: switching back must not require picking again.
 	expect(readRawSettings()).toMatchObject({ model: "prov/plain-levels", reasoning: "xhigh" });
 
@@ -526,7 +577,7 @@ test("a stored level the chosen model cannot run is flagged where the model is p
 	};
 	await command.handler("", inheritedCtx.ctx);
 	expect(settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "thinkingHeadroom").label)
-		.toBe("Thinking room (xhigh · inherited)");
+		.toBe("Thinking room (xhigh)");
 	// Only the change itself may speak: a warning emitted earlier would satisfy a
 	// bare `some`, so count what the action adds.
 	const before = inheritedCtx.notifications.length;
@@ -625,14 +676,18 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 	expect(byId("model").currentValue).toBe("session — follow the chat's model (current: prov/summarizer-model)  ← current summarizer");
 	expect(byId("promptCap").currentValue).toBe("auto · 32k");
 	expect(byId("ceiling").currentValue).toBe("auto · 16k");
-	expect(byId("replyCap").currentValue).toBe("auto");
+	// The number exists only at compaction time (pi's reserve enters it), so the row
+	// says where it comes from instead of showing a fabricated figure.
+	expect(byId("replyCap").currentValue).toBe("auto · at compaction");
 	expect(byId("charsPerToken").currentValue).toBe("3 (default)");
 
 	// Thinking starts at inherit (follow pi: the session's effective level) and
 	// offers "none" plus only the levels the model supports — xhigh/max need an
 	// explicit thinkingLevelMap entry.
-	expect(byId("thinking").currentValue).toBe("inherit");
-	expect(byId("thinking").values).toEqual(["inherit", "none", "minimal", "low", "medium", "high"]);
+	expect(byId("thinking").currentValue).toBe("inherit · no level");
+	// The row opens a picker; `values` (cycle-on-Enter) is gone with it.
+	expect(byId("thinking").values).toBeUndefined();
+	expect(typeof byId("thinking").submenu).toBe("function");
 
 	// Changing a row persists it; "inherit" removes the key instead of storing it.
 	call!.onChange("thinking", "low");
@@ -697,15 +752,16 @@ test("budget rows are editable: a number is stored, auto clears it, junk is refu
 	change("charsPerToken", "3.5");
 	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5 });
 	// With inherit and no session level known, nothing is sent: the reserve lands in
-	// the "inherit" slot, and the row says the level is inherited (not "none", which
-	// is a different intent).
+	// the "inherit" slot, and the row is titled with the no-level case (not "none",
+	// which is a different intent).
 	change("thinkingHeadroom", "0");
 	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5, thinkingHeadroom: { inherit: 0 } });
-	expect(row("thinkingHeadroom").label).toBe("Thinking room (no level · inherited)");
-	// "none" is an explicit choice and is written as itself.
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (no level)");
+	// "none" is an explicit choice and is written as itself; it sends nothing, so it
+	// edits the same no-level slot.
 	change("thinking", "none");
 	expect(readRawSettings()).toMatchObject({ reasoning: "none", thinkingHeadroom: { inherit: 0 } });
-	expect(row("thinkingHeadroom").label).toBe("Thinking room (none)");
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (no level)");
 	// A level the model offers gives the row its own key, and "auto" clears only it.
 	change("thinking", "high");
 	expect(row("thinkingHeadroom").label).toBe("Thinking room (high)");
@@ -794,7 +850,7 @@ test("under inherit the reserve row edits the session's level", async () => {
 	await command.handler("", ctx);
 
 	const row = () => settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "thinkingHeadroom");
-	expect(row()!.label).toBe("Thinking room (medium · inherited)");
+	expect(row()!.label).toBe("Thinking room (medium)");
 	// The literal, not a re-derivation of formatK: a formatting change must break this.
 	expect(row()!.currentValue).toBe("auto · 8.2k");
 
@@ -802,6 +858,67 @@ test("under inherit the reserve row edits the session's level", async () => {
 	settingsListCalls.at(-1)!.onChange("thinkingHeadroom", "9000");
 	expect(readRawSettings()).toMatchObject({ thinkingHeadroom: { medium: 9000 } });
 	expect(row()!.currentValue).toBe("9000");
+});
+
+test("the thinking picker marks the current level and hands back the intent, not the label", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	const model = makeModel("prov", "picker-model", 64000);
+	writeRawSettings({ model: "session", reasoning: "low" });
+	const { ctx } = makeCtx({ sessionId: "picker-rows", model, available: [model], thinkingLevel: "medium" });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", ctx);
+
+	const row = settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "thinking");
+	// A picker, not a cycle-on-Enter list.
+	expect(row.values).toBeUndefined();
+	expect(row.currentValue).toBe("low");
+
+	let picked: string | undefined = "unset";
+	const picker = row.submenu(row.currentValue, (value?: string) => { picked = value; });
+	const screen = picker.render(100).join("\n");
+	// Every intent is present, the current one is marked, and the session is named.
+	// Cursor and check mark both on the current entry: opening the picker shows the
+	// state before anything is pressed.
+	expect(screen).toContain("› ✓ low");
+	expect(screen).toContain("inherit");
+	expect(screen).toContain("none");
+	expect(screen).toContain("follows the session — it runs \"medium\"");
+	expect(screen).toContain("sends no level — the provider's default applies");
+
+	// Enter on the pre-selected entry returns the stored value itself, so a label
+	// change can never silently rewrite the setting.
+	picker.handleInput("\r");
+	expect(picked).toBe("low");
+});
+
+test("an undeclared level keeps its own reserve entry and the row says what is used instead", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	const model = makeModel("prov", "undeclared-rows", 64000);
+	// No xhigh in this model's definition, but the file still holds one — the state a
+	// model switch leaves behind.
+	writeRawSettings({ model: "session", reasoning: "xhigh", thinkingHeadroom: { xhigh: 20000 } });
+	const { ctx } = makeCtx({ sessionId: "undeclared-rows", model, available: [model], thinkingLevel: "medium" });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", ctx);
+
+	const row = (id: string) => settingsListCalls.at(-1)!.items.find((i: Any) => i.id === id);
+	// The reserve row edits the selected level's entry, so it keeps that entry's number.
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (xhigh)");
+	expect(row("thinkingHeadroom").currentValue).toBe("20000");
+	// And the description says which reserve compaction will use meanwhile.
+	expect(row("thinkingHeadroom").description).toContain('declares no "xhigh"');
+	expect(row("thinkingHeadroom").description).toContain('compaction sends "high"');
+	expect(row("thinkingHeadroom").description).toContain("16.4k");
+	// The row itself says what the definition declares.
+	expect(row("thinking").currentValue).toBe("xhigh · not declared");
 });
 
 test("usage is split: accepted replies stay separate from discarded ones", async () => {

@@ -23,8 +23,15 @@ Notable changes per version (Keep a Changelog format, SemVer).
 - **Editable budget rows.** Enter opens a one-line editor: a number is stored as
   an explicit override, an empty value or `auto` clears it back to the formula.
 - **Per-level thinking reserve.** `thinkingHeadroom` is stored per level
-  (`{"high": 16384, "inherit": 8192}`); the row names the level it edits, and the
-  reserve applied is the one of the level actually sent.
+  (`{"high": 16384, "inherit": 8192}`); the row is titled with the level it
+  edits — `Thinking room (no level)` when nothing is sent — and the reserve the
+  run applies is the one of the level actually sent.
+- **Thinking level picker.** The **Thinking** row opens a list instead of cycling
+  on every Enter: each choice says what it will send, the current one is
+  pre-selected, and the session's level is named. A level the model's definition
+  does not declare is labelled `not declared` in the row, in the picker and in a
+  compaction-time warning — pi's model entry is what the label reports, so the
+  wording no longer claims what the provider can do.
 - **Usage split.** `/compact` entries report `details.usageAccepted` and
   `details.usageDiscarded` next to the total `usage`, so retry waste is visible.
 

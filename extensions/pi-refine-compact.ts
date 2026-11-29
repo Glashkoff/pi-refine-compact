@@ -56,7 +56,7 @@
 
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { clampThinkingLevel, getSupportedThinkingLevels, uuidv7, type ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { Container, fuzzyFilter, getKeybindings, Input, SettingsList, type SettingItem, type SettingsListTheme, type SelectItem, SelectList, Spacer, Text } from "@earendil-works/pi-tui";
+import { Container, fuzzyFilter, getKeybindings, Input, SettingsList, type SettingItem, type SettingsListTheme, type SelectItem, SelectList, type SelectListTheme, Spacer, Text } from "@earendil-works/pi-tui";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -295,13 +295,7 @@ class ModelPicker extends Container {
 	}
 
 	private buildList(items: SelectItem[]): SelectList {
-		const list = new SelectList(items, Math.max(1, Math.min(items.length, 12)), {
-			selectedPrefix: (t) => this.theme.fg("accent", t),
-			selectedText: (t) => this.theme.fg("accent", t),
-			description: (t) => this.theme.fg("muted", t),
-			scrollInfo: (t) => this.theme.fg("muted", t),
-			noMatch: (t) => this.theme.fg("muted", t),
-		});
+		const list = new SelectList(items, Math.max(1, Math.min(items.length, 12)), selectTheme(this.theme));
 		list.onSelect = (item) => this.commit(item.value);
 		list.onCancel = () => this.commit(undefined);
 		return list;
@@ -336,6 +330,42 @@ class ModelPicker extends Container {
 		this.applyFilter(this.searchInput.getValue());
 	}
 }
+/** Level picker: every intent in one list, each entry saying what it means for the
+ * selected model. No search field — five or six fixed entries do not need filtering,
+ * and typing here would only promise a capability nobody needs. The current entry is
+ * pre-selected and marked, so opening the picker and pressing Esc changes nothing.
+ * It hands back the intent, never the display label: a label-to-value map would be a
+ * second place for the two to drift apart. */
+class ThinkingPicker extends Container {
+	private list: SelectList;
+
+	constructor(entries: ThinkingEntry[], theme: PickerTheme, commit: (value: string | undefined) => void) {
+		super();
+		this.addChild(new Text("Thinking level for summarization", 0, 0));
+		this.addChild(new Spacer(1));
+		this.list = new SelectList(
+			entries.map((entry) => ({
+				value: entry.value,
+				label: `${entry.current ? "✓" : " "} ${entry.label}`,
+				description: entry.note,
+			})),
+			Math.max(1, Math.min(entries.length, 12)),
+			selectTheme(theme),
+		);
+		const index = entries.findIndex((entry) => entry.current);
+		if (index >= 0) this.list.setSelectedIndex(index);
+		this.list.onSelect = (item) => commit(item.value);
+		this.list.onCancel = () => commit(undefined);
+		this.addChild(this.list);
+		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("dim", "  ↑/↓ select · Enter confirm · Esc cancel"), 0, 0));
+	}
+
+	handleInput(data: string): void {
+		this.list.handleInput(data);
+	}
+}
+
 // Retry infrastructure: in-memory chunk cache (C4), hash, length-cap error (C1)
 // ============================================================================
 
@@ -449,6 +479,112 @@ const ROW = {
 function formatK(tokens: number): string {
 	const k = tokens / 1000;
 	return `${k >= 100 ? Math.round(k) : Math.round(k * 10) / 10}k`;
+}
+
+/** One selectable thinking intent, as the settings row and the picker see it. */
+type ThinkingEntry = {
+	/** What the picker hands back and the file stores: `inherit`, `none`, or a level. */
+	value: string;
+	/** Primary column in the picker. */
+	label: string;
+	/** Second, muted line: what this entry means for the selected model. */
+	note: string;
+	/** The settings row's value column — a one-line version of `note`. */
+	summary: string;
+	current: boolean;
+};
+
+/** The three levels in play — selected, declared by the model's definition, sent by
+ * compaction — resolved once, so the settings row, the picker and the reserve row
+ * cannot describe the same state differently. `sent` is undefined when nothing is
+ * sent; `titleLevel` is the level the reserve row edits (undefined = no-level slot).
+ * "Declared" is what pi's model entry says — never a claim about what the provider
+ * can do, which pi does not report. */
+function thinkingLevels(args: {
+	reasoning: string;
+	chosen: string | undefined;
+	levels: string[];
+	model: CatalogModel | undefined;
+	sessionLevel: string | undefined;
+}): { entries: ThinkingEntry[]; sent: string | undefined; titleLevel: string | undefined } {
+	const { reasoning, chosen, levels, model, sessionLevel } = args;
+	const clampTo = (level: string | undefined): string | undefined => {
+		if (!level || !model) return undefined;
+		const clamped = clampThinkingLevel(model, level as ModelThinkingLevel);
+		return clamped === "off" ? undefined : clamped;
+	};
+	const selectedLevel = reasoning === REASONING_NONE ? undefined : chosen ?? sessionLevel;
+	const sent = clampTo(selectedLevel);
+	const sessionSent = clampTo(sessionLevel);
+	const entries: ThinkingEntry[] = [];
+	const add = (entry: Omit<ThinkingEntry, "current">): void => {
+		entries.push({ ...entry, current: entry.value === reasoning });
+	};
+
+	// Following the session: whatever level pi runs the chat with, so the entry names
+	// both — what the session runs and what this model's definition declares.
+	add({
+		value: REASONING_INHERIT,
+		label: REASONING_INHERIT,
+		note: !sessionLevel
+			? "the session runs no level, so nothing is sent"
+			: !model
+				? `session: "${sessionLevel}" — no summarizer, so nothing is sent`
+				: sessionSent === sessionLevel
+					? `follows the session — it runs "${sessionLevel}"`
+					: `follows the session — it runs "${sessionLevel}"; this model declares no such level, so compaction sends "${sessionSent ?? "no level"}"`,
+		summary: !sessionLevel
+			? `${REASONING_INHERIT} · no level`
+			: !model
+				? `${REASONING_INHERIT} · session ${sessionLevel} · no summarizer`
+				: sessionSent === sessionLevel
+					? `${REASONING_INHERIT} · session ${sessionLevel}`
+					: `${REASONING_INHERIT} · session ${sessionLevel} · not declared`,
+	});
+
+	// Sending nothing at all, so the provider's own default applies.
+	add({
+		value: REASONING_NONE,
+		label: REASONING_NONE,
+		note: "sends no level — the provider's default applies",
+		summary: REASONING_NONE,
+	});
+
+	// Every level the model's definition declares, in pi's order.
+	for (const level of levels) {
+		add({ value: level, label: level, note: "sent as is", summary: level });
+	}
+
+	// The selected level, when the definition has since dropped it. It stays in the
+	// list: the row shows the selection by value, so dropping it would blank the row
+	// while the file still holds it.
+	if (chosen && !levels.includes(chosen)) {
+		const chosenSent = clampTo(chosen);
+		add({
+			value: chosen,
+			label: chosen,
+			note: !model
+				? "no summarizer chosen, so nothing is sent"
+				: chosenSent
+					? `not declared in this model's definition — compaction sends "${chosenSent}"`
+					: "not declared in this model's definition, and it declares no level at all — nothing is sent",
+			summary: `${chosen} · not declared`,
+		});
+	}
+
+	return { entries, sent, titleLevel: selectedLevel };
+}
+
+/** The SelectList theme shared by every picker here: one definition, so a theme
+ * tweak cannot land in the model picker and miss the thinking one. */
+function selectTheme(theme: PickerTheme): SelectListTheme {
+	return {
+		selectedPrefix: (t) => theme.fg("accent", t),
+		selectedText: (t) => theme.fg("accent", t),
+		description: (t) => theme.fg("muted", t),
+		scrollInfo: (t) => theme.fg("muted", t),
+		noMatch: (t) => theme.fg("muted", t),
+	};
 }
 
 /** pi's own SettingsListTheme mapping, mirrored so no internal import is needed. */
@@ -591,6 +727,9 @@ class CompactSettingsView extends Container {
 	private list: SettingsList;
 	private items: SettingItem[] = [];
 	private modelRefs = new Map<string, string | null>();
+	/** Levels the selected model's definition declares, as of the last row build —
+	 * used by the change handler to say whether the new choice will actually be sent. */
+	private levels: string[] = [];
 
 	constructor(
 		private settings: CompactorSettings,
@@ -643,41 +782,54 @@ class CompactSettingsView extends Container {
 		this.modelRefs = new Map<string, string | null>(labels.map((label, i) => [label, refs[i] ?? null]));
 		if (known === -1 && s.model) this.modelRefs.set(modelValue, s.model);
 
-		// Only levels the model actually supports are offered; "off" is dropped because
-		// `none` below states the intent ("send nothing") more precisely, so the row
-		// never shows two entries that mean the same thing.
-		const levels = model && model.reasoning !== false
+		// Levels the model's own definition declares; "off" is dropped because `none`
+		// below states the intent ("send nothing") more precisely, so the list never
+		// shows two entries that mean the same thing.
+		const levels: string[] = model && model.reasoning !== false
 			? getSupportedThinkingLevels(model).filter((level) => level !== "off")
 			: [];
+		this.levels = levels;
 		const thinking = s.reasoning ?? REASONING_INHERIT;
 		const chosen = storedLevel(s);
-		// `inherit` sends the session's current effective level, so the reserve that
-		// applies is the one for that level — the same level pi would send. `none`
-		// and an `off` session send nothing, which uses the "inherit" reserve slot.
-		const inherited = s.reasoning === undefined || s.reasoning === REASONING_INHERIT;
 		const sessionLevel = this.deps.sessionLevel && this.deps.sessionLevel !== "off" ? this.deps.sessionLevel : undefined;
-		const effective = s.reasoning === REASONING_NONE ? undefined : chosen ?? (inherited ? sessionLevel : undefined);
-		const reserve = headroomFor(s, effective);
-		const supported = chosen === undefined || levels.includes(chosen as (typeof levels)[number]);
+		// One picture of the three levels in play — selected, declared, sent — so the
+		// row, the picker and the reserve row cannot describe the same state
+		// differently.
+		const picture = thinkingLevels({ reasoning: thinking, chosen, levels, model, sessionLevel });
+		const current = picture.entries.find((entry) => entry.current) ?? picture.entries[0]!;
+		const titleLevel = picture.titleLevel;
+		const sent = picture.sent;
+		// The reserve row edits the entry of the level in its title — the selected one.
+		// It is a per-level configuration, not a status display: an entry this model
+		// cannot send is still the entry being edited, and the description says what
+		// compaction uses instead for as long as that lasts.
+		const reserve = headroomFor(s, titleLevel);
 		const reserveValue = reserve.explicit
 			? String(reserve.tokens)
 			: reserve.known
 				? `auto · ${formatK(reserve.tokens)}`
 				: `default · ${formatK(reserve.tokens)} · unknown level`;
-		// The row is titled with the level it edits, and says where that level came
-		// from: a session level is shown as inherited, because that is the value pi
-		// would send and the one the reserve is sized for.
-		const reserveTitle = chosen
-			? chosen
-			: inherited
-				? sessionLevel ? `${sessionLevel} · inherited` : "no level · inherited"
-				: REASONING_NONE;
+		const reserveTitle = titleLevel ?? "no level";
+		const roomNote = !titleLevel
+			? " Used when no level is sent."
+			: model && !levels.includes(titleLevel)
+				? sent
+					? ` This model's definition declares no "${titleLevel}", so compaction sends "${sent}" and uses that level's reserve (${formatK(headroomFor(s, sent).tokens)}) for now.`
+					: ` This model's definition declares no "${titleLevel}" and declares no other level, so nothing is sent.`
+				: "";
+		const modelRef = model ? `${model.provider}/${model.id}` : "";
+		const undeclaredChosen = model && chosen && !levels.includes(chosen)
+			? ` pi's model definition for ${modelRef} declares no "${chosen}" level, so compaction sends the nearest declared level instead — currently "${sent ?? "no level"}". Nothing on this screen adds a level: pick a declared one here, or choose a model that declares it.`
+			: "";
+		const undeclaredSession = model && !chosen && sessionLevel && sent !== sessionLevel
+			? ` The session runs "${sessionLevel}", which this model's definition does not declare, so compaction sends "${sent ?? "no level"}" instead.`
+			: "";
 
 		this.items = [
 			{
 				id: ROW.model,
 				label: "Model",
-				description: "Summarizer for /compact — \"off\" keeps pi's stock compaction, \"session\" follows the chat's model.",
+				description: "Who writes the summary. \"session\" reuses the chat's model; \"off\" turns this extension off and leaves /compact to pi.",
 				currentValue: modelValue,
 				submenu: (_current, done) =>
 					new ModelPicker(
@@ -690,34 +842,28 @@ class CompactSettingsView extends Container {
 				id: ROW.thinking,
 				label: "Thinking",
 				description: model
-					? `Thinking level for summarizer calls. "inherit" follows the session's current effective thinking level, exactly as pi's stock compaction does${sessionLevel ? ` — right now that is "${sessionLevel}"` : " — the session runs no thinking level, so nothing is sent"}. "none" sends no level at all, so the provider's own default applies (the behaviour before this setting existed).${supported ? "" : ` "${chosen}" is stored but this model does not support it; compaction will use the nearest level it does.`}`
-					: `Thinking level for summarizer calls. Pick a summarizer model first: without one, nothing is sent${sessionLevel ? ` (the session runs "${sessionLevel}")` : ""}.`,
-				currentValue: thinking,
-				// Order mirrors intent: follow pi, then send nothing, then a fixed level.
-				// A stored level the model cannot run must stay in the list: SettingsList
-				// shows the selection by value, so dropping it would make the row display
-				// nothing at all while the file still holds that level.
-				values: supported
-					? [REASONING_INHERIT, REASONING_NONE, ...levels]
-					: [REASONING_INHERIT, REASONING_NONE, chosen as string, ...levels],
+					? `Level sent with each summarization call. "inherit" follows the session${sessionLevel ? ` — right now "${sessionLevel}"` : ", which runs no level, so nothing is sent"}; "none" sends nothing at all, leaving the provider's default.${undeclaredChosen}${undeclaredSession}`
+					: `Level sent with each summarization call. Pick a summarizer model first: without one nothing is sent${sessionLevel ? ` (the session runs "${sessionLevel}")` : ""}.`,
+				currentValue: current.summary,
+				submenu: (_current, done) => new ThinkingPicker(picture.entries, this.theme, (value) => done(value)),
 			},
 			// Budget rows: Enter opens the shared numeric editor; "auto" clears the
 			// override, so the displayed value falls back to the derived formula.
 			this.numericRow(ROW.thinkingHeadroom, `Thinking room (${reserveTitle})`,
-				`Thinking and the visible summary share the reply cap, so part of the reply is reserved before the model starts thinking. The reserve belongs to one level: auto uses pi's estimate for the level actually sent (minimal ~1k … max ~32k), and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis when no level is sent.${supported ? "" : ` "${chosen}" is not supported by this model — compaction will use the nearest level it supports, with that level's reserve.`}`,
+				`Part of the reply set aside for thinking before the summary text starts. Too small and the reply is cut off mid-sentence; too large and there is less room for the summary itself. auto follows the level actually sent (minimal ~1k … max ~32k), and ${formatK(DEFAULTS.thinkingHeadroom)} is used when no level is sent.${roomNote}`,
 				reserveValue,
 				reserve.explicit ? String(reserve.tokens) : "auto"),
 			this.numericRow(ROW.replyCap, "Reply cap",
-				"auto = 80% of reserveTokens plus the thinking room, capped by the model — reserveTokens is only known at compaction time. An explicit value is used as-is, with no thinking room on top.",
-				s.maxOutputTokens !== undefined ? String(s.maxOutputTokens) : "auto"),
+				"Largest reply one summarization call may produce. auto adds the thinking room to what pi's compaction budget allows, and that budget only exists at compaction time, so the number is not shown here. An explicit value is used as-is, with no thinking room on top.",
+				s.maxOutputTokens !== undefined ? String(s.maxOutputTokens) : "auto · at compaction"),
 			this.numericRow(ROW.promptCap, "Prompt cap",
-				`auto = min(${formatK(DEFAULTS.maxPromptTokens)}, 50% of the summarizer window).`,
+				`How much conversation goes into one summarization call: bigger means fewer, longer calls; smaller means more calls that each cost less. auto = min(${formatK(DEFAULTS.maxPromptTokens)}, 50% of the summarizer window).`,
 				s.maxPromptTokens !== undefined ? String(s.maxPromptTokens) : model ? `auto · ${formatK(autoPrompt)}` : "auto"),
 			this.numericRow(ROW.ceiling, "Ceiling",
-				"auto = min(35% of the summarizer window, 50% of the prompt cap, 60% of the reply the summarizer can actually write). The last term needs reserveTokens, so it is applied at compaction time — the number shown here can end up lower.",
+				"How large the running summary may grow before it is compressed instead of extended. Compressing costs an extra call and may drop detail. auto = min(35% of the summarizer window, 50% of the prompt cap, 60% of a reply the summarizer can actually write); the last term is applied at compaction time, so the number here can end up lower.",
 				s.summaryCeilingTokens !== undefined ? String(s.summaryCeilingTokens) : model ? `auto · ${formatK(autoCeiling)}` : "auto"),
 			this.numericRow(ROW.charsPerToken, "Chars/token",
-				"Symbols per token (not tokens per symbol): ~4 for English prose, ~2.4 for Cyrillic with JSON wrappers, ~1.5–2 for CJK. Any number ≥ 1 — decimals are fine.",
+				"A measuring stick for turning characters into token estimates — it changes the estimates, not the size of the result. ~4 for English prose, ~2.4 for Cyrillic with JSON wrappers, ~1.5–2 for CJK; any value ≥ 1, decimals are fine.",
 				s.charsPerToken !== undefined ? String(s.charsPerToken) : `${DEFAULTS.charsPerToken} (default)`),
 		];
 	}
@@ -768,7 +914,7 @@ class CompactSettingsView extends Container {
 						? `Thinking level: inherit (the session's current effective level${this.deps.sessionLevel ? ` — "${this.deps.sessionLevel}"` : ""})`
 						: value === REASONING_NONE
 							? "Thinking level: none (no level is sent — the provider's own default applies)"
-							: `Thinking level: ${value}`,
+							: `Thinking level: ${value}${this.levels.includes(value) ? "" : " · not declared by this model"}`,
 				);
 				this.reload(id);
 				return;
@@ -832,8 +978,8 @@ class CompactSettingsView extends Container {
 		if (getSupportedThinkingLevels(model).includes(level as ModelThinkingLevel)) return;
 		this.deps.notify(
 			inherited
-				? `pi-refine-compact: thinking "${level}" is inherited from the session and isn't supported by ${where} — compaction will use the nearest supported level; change it with /thinking`
-				: `pi-refine-compact: thinking "${level}" isn't supported by ${where} — compaction will use the nearest supported level until you pick another in /compact-model`,
+				? `pi-refine-compact: thinking "${level}" is inherited from the session and isn't declared in ${where}'s model definition — compaction will use the nearest declared level; change it with /thinking`
+				: `pi-refine-compact: thinking "${level}" isn't declared in ${where}'s model definition — compaction will use the nearest declared level until you pick another in /compact-model`,
 		);
 	}
 }
@@ -1025,7 +1171,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 				? "inherited from the session — change it with /thinking"
 				: "set in /compact-model — change it there";
 			ctx.ui.notify(
-				`pi-refine-compact: thinking "${clampedFrom}" (${origin}) is not supported by ${resolvedRef} — using "${reasoning ?? "no level"}" and its own reserve (${headroom} tokens)`,
+				`pi-refine-compact: thinking "${clampedFrom}" (${origin}) is not declared in ${resolvedRef}'s model definition — using "${reasoning ?? "no level"}" and its own reserve (${headroom} tokens)`,
 				"warning",
 			);
 		}
