@@ -43,6 +43,10 @@
  *   maxPromptTokens     hard cap on one summarizer request, chars-per-token based
  *   maxOutputTokens     maxTokens for summarizer calls
  *   summaryCeilingTokens  when the accumulated summary exceeds this, it is compressed
+ *   thinkingHeadroom    reserve kept for thinking, per level ({"high": 16384}; the
+ *                       "inherit" key covers the no-level case)
+ *   reasoning           thinking effort; a level the model cannot run is clamped at
+ *                       compaction time and announced
  *   charsPerToken       chars-per-token estimate for your typical conversation language
  *
  * If the summarization model is unavailable — fails with an error as usual.
@@ -76,7 +80,11 @@ interface CompactorSettings {
 	maxPromptTokens?: number;
 	maxOutputTokens?: number;
 	summaryCeilingTokens?: number;
-	thinkingHeadroom?: number;
+	/** Reserve kept for thinking, keyed by level ("inherit" when no level is sent).
+	 * An absent key = the built-in estimate for that level. Keyed by level name,
+	 * not by model: the same `high` is a different effort on different
+	 * summarizers, but a per-model tree would be a config nobody reads. */
+	thinkingHeadroom?: Record<string, number>;
 	charsPerToken?: number;
 	reasoning?: string | null;
 }
@@ -127,10 +135,6 @@ function optNonNegInt(v: unknown): number | undefined {
  * (pi principle: invalid settings are an error on read, not a silent rollback)
  * and fall back to their auto formula.
  */
-// Local copy: pi-ai declares these in providers/model-schema but does not
-// re-export them from the package root; a deep dist import would be worse.
-const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
 function parseSettings(raw: unknown, warn: (msg: string) => void): CompactorSettings {
 	const out: CompactorSettings = { model: null };
 	if (typeof raw !== "object" || raw === null) return out;
@@ -140,7 +144,7 @@ function parseSettings(raw: unknown, warn: (msg: string) => void): CompactorSett
 	const modelInvalid = r.model !== undefined && r.model !== null && !out.model;
 	if (modelInvalid) warn(`model: expected non-empty string — ignoring (native: pi's stock compaction)`);
 
-	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens", "thinkingHeadroom"] as const) {
+	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens"] as const) {
 		const parsed = optNonNegInt(r[key]);
 		if (r[key] !== undefined && parsed === undefined) warn(`${key}: expected a non-negative integer — ignoring (auto)`);
 		if (parsed !== undefined) out[key] = parsed;
@@ -148,16 +152,56 @@ function parseSettings(raw: unknown, warn: (msg: string) => void): CompactorSett
 	const reasoning = r.reasoning;
 	// "inherit", null and "off" all mean "send no level" — normalize them to one
 	// value so the file and the settings list never show a false choice.
-	if (reasoning === null) out.reasoning = REASONING_INHERIT;
+	const parseLevel = (value: unknown, key: string): string | undefined => {
+		if (value === null) return undefined;
+		if (typeof value !== "string") {
+			warn(`${key}: expected a thinking level name — ignoring (auto: inherit)`);
+			return undefined;
+		}
+		const level = value.trim().toLowerCase();
+		if (!level || level === REASONING_INHERIT || level === "off") return undefined;
+		// Shape only, deliberately: the level names come from pi-ai and the
+		// provider, so this build cannot own the list. A name nobody supports is
+		// caught at compaction time by clampThinkingLevel, with a warning — the
+		// alternative, a hardcoded list here, would silently drop a level that a
+		// newer pi knows and this file legitimately stores.
+		if (/^[a-z][a-z0-9_-]*$/.test(level)) return level;
+		warn(`${key}: "${value}" is not a level name — ignoring (auto: inherit)`);
+		return undefined;
+	};
+	if (reasoning === null || reasoning === "off") out.reasoning = REASONING_INHERIT;
 	else if (typeof reasoning === "string") {
-		const level = reasoning.trim().toLowerCase();
-		// Never forward raw input: unclamped providers map unknown levels
-		// (including "off") to maximum effort.
-		if (level === REASONING_INHERIT || level === "off") out.reasoning = REASONING_INHERIT;
-		else if ((THINKING_LEVELS as readonly string[]).includes(level)) out.reasoning = level;
-		else warn(`reasoning: expected inherit/minimal/low/medium/high/xhigh/max/off — ignoring (auto: inherit)`);
+		const level = parseLevel(reasoning, "reasoning");
+		out.reasoning = level ?? REASONING_INHERIT;
+	} else if (reasoning !== undefined) {
+		warn(`reasoning: expected a thinking level name — ignoring (auto: inherit)`);
 	}
-	else if (reasoning !== undefined) warn(`reasoning: expected inherit/minimal/low/medium/high/xhigh/max/off — ignoring (auto: inherit)`);
+	// Reserve per level. A single number is the shape of the unreleased builds:
+	// it applied to whatever level was in effect, so bind it to the stored level.
+	const headroom = r.thinkingHeadroom;
+	if (typeof headroom === "number") {
+		const parsed = optNonNegInt(headroom);
+		const level = storedLevel(out);
+		if (parsed === undefined) warn(`thinkingHeadroom: expected a non-negative integer — ignoring (auto)`);
+		else if (level) out.thinkingHeadroom = { [level]: parsed };
+		else warn(`thinkingHeadroom: a single number now belongs to one level — choose a thinking level, then set it in /compact-model (ignored)`);
+	} else if (headroom !== undefined && headroom !== null) {
+		if (typeof headroom !== "object" || Array.isArray(headroom)) {
+			warn(`thinkingHeadroom: expected an object of level → tokens — ignoring (auto)`);
+		} else {
+			const map: Record<string, number> = {};
+			for (const [rawKey, value] of Object.entries(headroom as Record<string, unknown>)) {
+				const key = rawKey.trim().toLowerCase() || REASONING_INHERIT;
+				const parsed = optNonNegInt(value);
+				if (parsed === undefined) {
+					warn(`thinkingHeadroom.${rawKey}: expected a non-negative integer — ignoring`);
+					continue;
+				}
+				map[key] = parsed;
+			}
+			if (Object.keys(map).length > 0) out.thinkingHeadroom = map;
+		}
+	}
 	const cpt = r.charsPerToken;
 	if (cpt !== undefined) {
 		if (typeof cpt === "number" && Number.isFinite(cpt) && cpt >= 1) out.charsPerToken = cpt;
@@ -184,9 +228,12 @@ function writeSettings(s: CompactorSettings): void {
 	// "session" is stored verbatim (never rewritten to a concrete ref); auto
 	// fields stay absent — the file contains only explicit overrides.
 	const out: Record<string, unknown> = { model: s.model };
-	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens", "thinkingHeadroom"] as const) {
+	for (const key of ["maxPromptTokens", "maxOutputTokens", "summaryCeilingTokens"] as const) {
 		if (s[key] !== undefined) out[key] = s[key];
 	}
+	// Reserves are written per level; an empty map means "everything auto", so it
+	// is dropped rather than stored as `{}`.
+	if (s.thinkingHeadroom && Object.keys(s.thinkingHeadroom).length > 0) out.thinkingHeadroom = s.thinkingHeadroom;
 	if (s.charsPerToken !== undefined) out.charsPerToken = s.charsPerToken;
 	// "inherit" is the absence of a choice: writing it would put a key in the file
 	// that the user never picked (a model change would do it on every run).
@@ -343,6 +390,26 @@ const SESSION_MODEL_MARKER = "session";
 /** `settings.reasoning` value meaning "send no thinking level" (provider default).
  * `null` and `"off"` normalize to it: all three mean the same request. */
 const REASONING_INHERIT = "inherit";
+
+/** The level a settings object names, when it names one at all. */
+function storedLevel(s: CompactorSettings): string | undefined {
+	const level = s.reasoning?.trim().toLowerCase();
+	if (!level || level === REASONING_INHERIT || level === "off") return undefined;
+	return level;
+}
+
+/** Reserve for one level: the user's entry, else the built-in estimate, else the
+ * base reserve for a level this build has never heard of. `known` says whether the
+ * number came from an estimate, so callers can tell "default" apart from "guessed". */
+function headroomFor(s: CompactorSettings, level: string | undefined): { tokens: number; explicit: boolean; known: boolean } {
+	const explicit = s.thinkingHeadroom?.[level ?? REASONING_INHERIT];
+	if (explicit !== undefined) return { tokens: explicit, explicit: true, known: true };
+	if (!level) return { tokens: DEFAULTS.thinkingHeadroom, explicit: false, known: true };
+	const builtin = (DEFAULTS.thinkingHeadroomByLevel as Record<string, number>)[level];
+	return builtin !== undefined
+		? { tokens: builtin, explicit: false, known: true }
+		: { tokens: DEFAULTS.thinkingHeadroom, explicit: false, known: false };
+}
 
 /** Custom-entry type for the compaction progress log (durable, not sent to LLM). */
 const PROGRESS_ENTRY_TYPE = "refine-compact-progress";
@@ -566,10 +633,17 @@ class CompactSettingsView extends Container {
 			? getSupportedThinkingLevels(model).filter((level) => level !== "off")
 			: [];
 		const thinking = s.reasoning ?? REASONING_INHERIT;
-		// What the headroom would be for the level currently chosen (the row shows
-		// the derived number, not the constant), or the inherit basis when none is.
-		const level = s.reasoning && s.reasoning !== REASONING_INHERIT ? (s.reasoning as ModelThinkingLevel) : undefined;
-		const autoHeadroom = level ? DEFAULTS.thinkingHeadroomByLevel[level] : DEFAULTS.thinkingHeadroom;
+		// The reserve row belongs to one level, so it says which: the stored level
+		// (what the user picked, even if this model cannot run it) is the key both
+		// for reading the value and for writing it back.
+		const level = storedLevel(s);
+		const reserve = headroomFor(s, level);
+		const supported = level === undefined || levels.includes(level as (typeof levels)[number]);
+		const reserveValue = reserve.explicit
+			? String(reserve.tokens)
+			: reserve.known
+				? `auto · ${formatK(reserve.tokens)}`
+				: `default · ${formatK(reserve.tokens)} · unknown level`;
 
 		this.items = [
 			{
@@ -588,16 +662,20 @@ class CompactSettingsView extends Container {
 				id: ROW.thinking,
 				label: "Thinking",
 				description: model
-					? "Thinking effort for summarizer calls. \"inherit\" sends no level — the provider default, exactly as before this setting existed."
+					? `Thinking effort for summarizer calls. "inherit" sends no level — the provider default, exactly as before this setting existed.${supported ? "" : ` "${level}" is stored but this model does not support it; compaction will use the nearest level it does.`}`
 					: "Thinking effort for summarizer calls. Pick a summarizer model first: without one, no level is sent.",
 				currentValue: thinking,
-				values: [REASONING_INHERIT, ...levels],
+				// A stored level the model cannot run must stay in the list: SettingsList
+				// shows the selection by value, so dropping it would make the row display
+				// nothing at all while the file still holds that level.
+				values: supported ? [REASONING_INHERIT, ...levels] : [REASONING_INHERIT, level as string, ...levels],
 			},
 			// Budget rows: Enter opens the shared numeric editor; "auto" clears the
 			// override, so the displayed value falls back to the derived formula.
-			this.numericRow(ROW.thinkingHeadroom, "Thinking room",
-				`Thinking and the visible summary share the reply cap. auto follows the chosen level (minimal ~1k … max ~32k, from pi's own estimates) and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis while no level is sent.`,
-				s.thinkingHeadroom !== undefined ? String(s.thinkingHeadroom) : `auto · ${formatK(autoHeadroom)}`),
+			this.numericRow(ROW.thinkingHeadroom, `Thinking room (${thinking})`,
+				`Thinking and the visible summary share the reply cap. The reserve belongs to one level: auto follows that level (minimal ~1k … max ~32k, from pi's own estimates), and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis while no level is sent.${supported ? "" : ` "${level}" is not supported by this model — compaction will use the nearest level it supports, with that level's reserve.`}`,
+				reserveValue,
+				reserve.explicit ? String(reserve.tokens) : "auto"),
 			this.numericRow(ROW.replyCap, "Reply cap",
 				"auto = 80% of reserveTokens plus the thinking room, capped by the model — reserveTokens is only known at compaction time. An explicit value is used as-is, with no thinking room on top.",
 				s.maxOutputTokens !== undefined ? String(s.maxOutputTokens) : "auto"),
@@ -613,9 +691,11 @@ class CompactSettingsView extends Container {
 		];
 	}
 
-	/** A budget row plus the editor it opens on Enter. */
-	private numericRow(id: string, label: string, description: string, currentValue: string): SettingItem {
+	/** A budget row plus the editor it opens on Enter. `prefill` overrides the stored
+	 * value for rows whose field is not one number (the per-level reserves). */
+	private numericRow(id: string, label: string, description: string, currentValue: string, prefill?: string): SettingItem {
 		const spec = NUMERIC_ROWS[id]!;
+		const stored = this.settings[spec.field as keyof CompactorSettings];
 		return {
 			id,
 			label,
@@ -624,7 +704,7 @@ class CompactSettingsView extends Container {
 			submenu: (_current, done) =>
 				new NumberSubmenu(
 					label,
-					this.settings[spec.field] !== undefined ? String(this.settings[spec.field]) : "auto",
+					prefill ?? (stored !== undefined ? String(stored) : "auto"),
 					spec.kind,
 					this.theme,
 					(value) => done(value),
@@ -642,6 +722,7 @@ class CompactSettingsView extends Container {
 				this.settings = next;
 				this.deps.save(next);
 				this.deps.notify(modelSelectionMessage(ref, this.deps.sessionLabel));
+				this.warnIfLevelUnsupported(next, ref === SESSION_MODEL_MARKER ? "the session model" : ref ?? "this model");
 				this.reload(id);
 				return;
 			}
@@ -662,6 +743,21 @@ class CompactSettingsView extends Container {
 				if (!spec) return;
 				const parsed = parseNumericInput(spec.kind, value);
 				if (parsed === undefined) return; // the editor rejects, this is the backstop
+				// The reserve row writes one entry, keyed by the level it belongs to
+				// ("inherit" covers the no-level case), and "auto" deletes just that one.
+				if (spec.field === "thinkingHeadroom") {
+					const key = storedLevel(next) ?? REASONING_INHERIT;
+					const map = { ...(next.thinkingHeadroom ?? {}) };
+					if (parsed === "auto") delete map[key];
+					else map[key] = parsed;
+					if (Object.keys(map).length > 0) next.thinkingHeadroom = map;
+					else delete next.thinkingHeadroom;
+					this.settings = next;
+					this.deps.save(next);
+					this.deps.notify(parsed === "auto" ? `thinking room (${key}): auto (estimate)` : `thinking room (${key}): ${parsed}`);
+					this.reload(id);
+					return;
+				}
 				if (parsed === "auto") delete next[spec.field];
 				else next[spec.field] = parsed;
 				this.settings = next;
@@ -681,6 +777,21 @@ class CompactSettingsView extends Container {
 		const list = this.buildList(selectId);
 		this.children[2] = list;
 		this.list = list;
+	}
+
+	/** A stored level the chosen model cannot run is clamped at compaction time, so
+	 * the substitution is announced where the model is chosen rather than hours
+	 * later in a run. Silence when the level is supported — a warning on every
+	 * model change would be noise. */
+	private warnIfLevelUnsupported(next: CompactorSettings, where: string): void {
+		const level = storedLevel(next);
+		if (!level) return;
+		const model = this.deps.resolveModel(next);
+		if (!model || model.reasoning === false) return;
+		if (getSupportedThinkingLevels(model).includes(level as ModelThinkingLevel)) return;
+		this.deps.notify(
+			`pi-refine-compact: thinking "${level}" isn't supported by ${where} — compaction will use the nearest supported level until you pick another in /compact-model`,
+		);
 	}
 }
 // ============================================================================
@@ -829,14 +940,15 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 			? (settings.reasoning as ModelThinkingLevel)
 			: undefined;
 		let reasoning: ModelThinkingLevel | undefined;
+		// The settings may name a level this build has never heard of (pi ships new
+		// ones), so the cast above is a promise we cannot keep at compile time:
+		// clampThinkingLevel is what actually decides, using the model's real list.
+		let clampedFrom: string | undefined;
 		if (requested) {
 			const clamped = clampThinkingLevel(model, requested);
-			if (clamped !== requested) {
-				ctx.ui.notify(
-					`pi-refine-compact: reasoning "${requested}" is not supported by ${resolvedRef} — using "${clamped}"`,
-					"warning",
-				);
-			}
+			// The message needs the reserve, which is only known below — remember the
+			// mismatch and report it once both numbers exist.
+			if (clamped !== requested) clampedFrom = requested;
 			reasoning = clamped === "off" ? undefined : clamped;
 		}
 		const modelMaxTokens = model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY;
@@ -847,20 +959,23 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 				? maxTokensHardCeiling
 				: Math.min(maxTokensHardCeiling, Math.max(DEFAULTS.maxOutputTokensFloor, Math.floor(reserveTokens * 0.8))));
 		// Thinking shares maxTokens with the visible summary, so the reply cap has to
-		// carry both. The allowance follows the level actually sent (a clamped level
-		// counts, not the requested one); "inherit" sends nothing, so it keeps the
-		// base hedge for whatever the provider does on its own. An explicit
-		// thinkingHeadroom overrides either default without a floor — 0 is a choice.
-		// The table is typed for today's levels: a level added by a newer pi-ai
-		// would index to undefined, and visibleTokens + undefined is NaN, which a
-		// provider rejects as a bad request. Fall back to the base reserve and say
-		// so, because the numbers in `details.budgets` then stop matching the level.
-		const knownLevel = reasoning !== undefined && reasoning in DEFAULTS.thinkingHeadroomByLevel;
-		const levelHeadroom = reasoning ? DEFAULTS.thinkingHeadroomByLevel[reasoning] : DEFAULTS.thinkingHeadroom;
-		const headroom = settings.thinkingHeadroom ?? (Number.isFinite(levelHeadroom) ? levelHeadroom : DEFAULTS.thinkingHeadroom);
-		if (settings.thinkingHeadroom === undefined && reasoning && !knownLevel) {
+		// carry both. The reserve follows the level actually sent, not the one the
+		// settings name: the provider spends its thinking tokens for the level it
+		// receives, so a level clamped for this model brings its own number rather
+		// than the number tuned for a level this model cannot run. "inherit" sends
+		// nothing and keeps the base reserve; an explicit entry overrides any level
+		// without a floor — 0 is a choice.
+		const reserve = headroomFor(settings, reasoning);
+		const headroom = reserve.tokens;
+		if (clampedFrom) {
 			ctx.ui.notify(
-				`pi-refine-compact: thinking level "${reasoning}" is unknown to this extension — reserving ${headroom} tokens for thinking, so answers may be shorter than usual. Exact value: /compact-model → Thinking room`,
+				`pi-refine-compact: thinking "${clampedFrom}" is not supported by ${resolvedRef} — using "${reasoning ?? "no level"}" and its own reserve (${headroom} tokens); change the level in /compact-model`,
+				"warning",
+			);
+		}
+		if (reasoning && !reserve.known) {
+			ctx.ui.notify(
+				`pi-refine-compact: thinking level "${reasoning}" has no reserve in this version — using the ${headroom}-token default, so answers may be shorter than usual. Set one for it in /compact-model → Thinking room`,
 				"warning",
 			);
 		}

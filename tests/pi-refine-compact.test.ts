@@ -388,14 +388,17 @@ test("thinking is inherit by default; an explicit level is clamped to what the m
 	const plainCtx = makeCtx({ sessionId: "think-plain", model: plain });
 	await compactHandler(makeEvent(turns(4, "plain")), plainCtx.ctx);
 	expect(plainCtx.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
-	expect(plainCtx.notifications.some((n) => n.level === "warning" && n.message.includes('using "off"'))).toBe(true);
+	expect(plainCtx.notifications.some((n) => n.level === "warning" && n.message.includes('using "no level"'))).toBe(true);
 
-	// Junk is rejected on read and ignored — inherit remains, never forwarded raw.
+	// A level name this build does not know is kept on read (the list belongs to
+	// pi and the provider, not to us) and settled at compaction time instead: the
+	// mock knows no "ultra", so it falls back to the model's first level, loudly.
 	writeRawSettings({ model: "session", reasoning: "ultra" });
 	const junk = makeCtx({ sessionId: "think-junk", model });
 	await compactHandler(makeEvent(turns(4, "junk")), junk.ctx);
-	expect(junk.notifications.some((n) => n.level === "warning" && n.message.includes("reasoning"))).toBe(true);
-	expect(junk.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
+	expect(junk.notifications.some((n) => n.level === "warning" && n.message.includes('thinking "ultra"'))).toBe(true);
+	// Only levels the model actually supports are ever sent.
+	expect(junk.completeCalls.every((c: Any) => c.options?.reasoning === "minimal" || c.options?.reasoning === undefined)).toBe(true);
 });
 
 test("requested maxTokens covers the visible budget plus thinking headroom", async () => {
@@ -439,9 +442,46 @@ test("the thinking headroom follows the level, and a setting overrides it", asyn
 	// xhigh needs an explicit level map: clamped down to high, and the allowance
 	// follows the level actually sent, not the one that was asked for.
 	expect((await run({ reasoning: "xhigh" }, "hr-xhigh")).maxTokens).toBe(visible + 16384);
-	// An explicit number overrides any level default, with no floor applied.
-	expect((await run({ reasoning: "low", thinkingHeadroom: 4096 }, "hr-set")).maxTokens).toBe(visible + 4096);
-	expect((await run({ thinkingHeadroom: 0 }, "hr-zero")).maxTokens).toBe(visible);
+	// An explicit reserve overrides the level's default, with no floor applied.
+	expect((await run({ reasoning: "low", thinkingHeadroom: { low: 4096 } }, "hr-set")).maxTokens).toBe(visible + 4096);
+	expect((await run({ reasoning: "low", thinkingHeadroom: { low: 0 } }, "hr-zero")).maxTokens).toBe(visible);
+	// The reserve belongs to the level that is sent: a clamped level brings its own
+	// number, not the number tuned for the level the model cannot run.
+	expect((await run({ reasoning: "xhigh", thinkingHeadroom: { xhigh: 4096, high: 2048 } }, "hr-clamped")).maxTokens)
+		.toBe(visible + 2048);
+	// A single number is the old shape: it binds to the stored level. With no level
+	// stored there is nothing to bind to, so it is ignored (and said so on read).
+	expect((await run({ reasoning: "low", thinkingHeadroom: 4096 }, "hr-legacy")).maxTokens).toBe(visible + 4096);
+	const orphan = await run({ thinkingHeadroom: 4096 }, "hr-orphan");
+	expect(orphan.maxTokens).toBe(visible + 8192);
+	expect(orphan.notifications.some((n) => n.message.includes("a single number now belongs to one level"))).toBe(true);
+});
+
+test("a stored level the chosen model cannot run is flagged where the model is picked", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	const model = makeModel("prov", "plain-levels", 64000); // no xhigh/max map
+	writeRawSettings({ model: "session", reasoning: "xhigh" });
+	const { ctx, notifications } = makeCtx({ sessionId: "unsupported-level", model, available: [model] });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", ctx);
+
+	const items = () => settingsListCalls.at(-1)!.items;
+	const row = (id: string) => items().find((i: Any) => i.id === id);
+	// The stored level is shown, not hidden, and the reserve row says it belongs to it.
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (xhigh)");
+	expect(row("thinkingHeadroom").description).toContain("not supported by this model");
+	// SettingsList displays a selection by value, so the stored level must be listed.
+	expect(row("thinking").values).toContain("xhigh");
+
+	// Choosing a model that cannot run the stored level says so immediately.
+	settingsListCalls.at(-1)!.onChange("model", "prov/plain-levels   [64k ctx]");
+	expect(notifications.some((n) => n.message.includes('thinking "xhigh" isn\'t supported by prov/plain-levels'))).toBe(true);
+	// The file keeps the choice: switching back must not require picking again.
+	expect(readRawSettings()).toMatchObject({ model: "prov/plain-levels", reasoning: "xhigh" });
 });
 
 test("an explicit maxOutputTokens keeps no thinking headroom, and says so", async () => {
@@ -592,8 +632,19 @@ test("budget rows are editable: a number is stored, auto clears it, junk is refu
 	// chars-per-token is a ratio, not an integer, and thinking room accepts 0.
 	change("charsPerToken", "3.5");
 	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5 });
+	// The thinking reserve belongs to one level: with no level stored it lands in
+	// the "inherit" slot, and the row says so.
 	change("thinkingHeadroom", "0");
-	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5, thinkingHeadroom: 0 });
+	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5, thinkingHeadroom: { inherit: 0 } });
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (inherit)");
+	// A level the model offers gives the row its own key, and "auto" clears only it.
+	change("thinking", "high");
+	change("thinkingHeadroom", "12000");
+	expect(readRawSettings()).toMatchObject({ reasoning: "high", thinkingHeadroom: { inherit: 0, high: 12000 } });
+	expect(row("thinkingHeadroom").currentValue).toBe("12000");
+	change("thinkingHeadroom", "auto");
+	expect(readRawSettings()).toMatchObject({ reasoning: "high", thinkingHeadroom: { inherit: 0 } });
+	expect(row("thinkingHeadroom").currentValue).toBe("auto · 16.4k");
 });
 
 test("the chunk cache is scoped by thinking effort too", async () => {
