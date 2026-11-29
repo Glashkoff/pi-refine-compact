@@ -3,6 +3,48 @@
 Notable changes per version (Keep a Changelog format, SemVer).
 
 
+## [0.3.0] - unreleased
+
+### Added
+
+- **Thinking effort for the summarizer.** `/compact-model` gained a **Thinking**
+  row: `inherit` (the default — no level is sent, exactly as in 0.2.1) or any
+  level the chosen model supports, resolved with pi's own clamping and announced
+  when a level has to be substituted. The reply cap grows by a per-level reserve,
+  because thinking and the written summary share one budget. Originally proposed
+  by CloudedQuartz in [#2](https://github.com/Glashkoff/pi-refine-compact/pull/2).
+- **Settings list.** `/compact-model` is now a flat native settings list (pi's
+  own `SettingsList`): model, thinking effort and the budget rows in one place,
+  every row stating where its value comes from. Outside interactive TUI mode the
+  plain selector still works.
+- **Editable budget rows.** Enter opens a one-line editor: a number is stored as
+  an explicit override, an empty value or `auto` clears it back to the formula.
+- **Per-level thinking reserve.** `thinkingHeadroom` is stored per level
+  (`{"high": 16384, "inherit": 8192}`); the row names the level it edits, and the
+  reserve applied is the one of the level actually sent.
+- **Usage split.** `/compact` entries report `details.usageAccepted` and
+  `details.usageDiscarded` next to the total `usage`, so retry waste is visible.
+
+### Changed
+
+- **The summary ceiling is measured against the writable reply**, not against
+  `maxTokens`: the thinking allowance inside `maxTokens` produces no summary
+  text, so counting it permitted a summary no reply could re-emit. Automatic
+  ceilings are therefore stricter on levels that think a lot.
+- **Minimum pi is 1.7.0** (`peerDependencies`): the settings list is built from
+  `pi-tui`'s `SettingsList` and `ctx.ui.custom`, which older versions do not
+  provide.
+
+### Fixed
+
+- **A newly selected summarizer model is persisted.** The row mapped only the
+  currently selected label back to a ref, so choosing another model wrote
+  nothing and the display snapped back on the next rebuild.
+- **The ceiling operand no longer exceeds the reply budget** (see Changed).
+- **An unknown thinking level can no longer poison the request.** A level this
+  build has no reserve for falls back to the base reserve with a warning instead
+  of producing `maxTokens: NaN`.
+
 ## [0.2.1] - 2026-10-04
 
 ### Added
