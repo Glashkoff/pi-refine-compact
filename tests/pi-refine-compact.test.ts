@@ -146,6 +146,8 @@ interface CtxOptions {
 	sessionId: string;
 	model?: Any;
 	available?: Any[];
+	/** `ctx.thinkingLevel`: the session's current effective thinking level. */
+	thinkingLevel?: string;
 }
 
 function makeCtx(opts: CtxOptions) {
@@ -168,6 +170,7 @@ function makeCtx(opts: CtxOptions) {
 			},
 		},
 		model: opts.model,
+		thinkingLevel: opts.thinkingLevel,
 		sessionManager: { getSessionId: () => opts.sessionId },
 	};
 	return { ctx, notifications, completeCalls };
@@ -354,13 +357,42 @@ test("thinking is inherit by default; an explicit level is clamped to what the m
 	// Muse-spark shape: thinking model whose map excludes "off" (null).
 	const model = { ...makeModel("prov", "think-model", 16000), thinkingLevelMap: { off: null } };
 
-	// Absent setting = inherit: no level is sent, nothing changes for existing users.
+	// Absent setting = inherit, and pi's rule for summarization is to send the
+	// session's current effective thinking level — exactly what stock compaction does.
 	writeRawSettings({ model: "session" });
-	const absent = makeCtx({ sessionId: "think-absent", model });
-	await compactHandler(makeEvent(turns(4, "absent")), absent.ctx);
-	expect(absent.completeCalls.length).toBeGreaterThan(0);
-	expect(absent.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
-	expect(absent.notifications.some((n) => n.level === "warning" && n.message.includes("reasoning"))).toBe(false);
+	const inherited = makeCtx({ sessionId: "think-absent", model, thinkingLevel: "medium" });
+	await compactHandler(makeEvent(turns(4, "absent")), inherited.ctx);
+	expect(inherited.completeCalls.length).toBeGreaterThan(0);
+	expect(inherited.completeCalls.every((c: Any) => c.options?.reasoning === "medium")).toBe(true);
+	expect(inherited.notifications.some((n) => n.level === "warning")).toBe(false);
+
+	// Inherit on a session that runs no thinking level: nothing to send.
+	const inheritedOff = makeCtx({ sessionId: "think-absent-off", model, thinkingLevel: "off" });
+	await compactHandler(makeEvent(turns(4, "absent-off")), inheritedOff.ctx);
+	// `every` on an empty list is true, so require that a request was actually made.
+	expect(inheritedOff.completeCalls.length).toBeGreaterThan(0);
+	expect(inheritedOff.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
+	expect(inheritedOff.notifications.some((n) => n.level === "warning")).toBe(false);
+
+	// "none" is the explicit opposite: send no level even though the session has one,
+	// so the provider's own default applies.
+	writeRawSettings({ model: "session", reasoning: "none" });
+	const none = makeCtx({ sessionId: "think-none", model, thinkingLevel: "medium" });
+	await compactHandler(makeEvent(turns(4, "none")), none.ctx);
+	expect(none.completeCalls.length).toBeGreaterThan(0);
+	expect(none.completeCalls.every((c: Any) => !("reasoning" in (c.options ?? {})))).toBe(true);
+	expect(none.notifications.some((n) => n.level === "warning")).toBe(false);
+
+	// A level the session uses but the summarizer cannot run is clamped, and the
+	// warning says the level came from the session (change it with /thinking).
+	writeRawSettings({ model: "session" });
+	const inheritedHigh = makeCtx({ sessionId: "think-absent-xhigh", model, thinkingLevel: "xhigh" });
+	await compactHandler(makeEvent(turns(4, "absent-xhigh")), inheritedHigh.ctx);
+	expect(inheritedHigh.completeCalls.length).toBeGreaterThan(0);
+	expect(inheritedHigh.completeCalls.every((c: Any) => c.options?.reasoning === "high")).toBe(true);
+	expect(inheritedHigh.notifications.some((n) => n.level === "warning"
+		&& n.message.includes('thinking "xhigh" (inherited from the session')
+		&& n.message.includes('using "high"'))).toBe(true);
 
 	// An explicit level is forwarded as-is (case-insensitive on read).
 	writeRawSettings({ model: "session", reasoning: "Medium" });
@@ -482,6 +514,31 @@ test("a stored level the chosen model cannot run is flagged where the model is p
 	expect(notifications.some((n) => n.message.includes('thinking "xhigh" isn\'t supported by prov/plain-levels'))).toBe(true);
 	// The file keeps the choice: switching back must not require picking again.
 	expect(readRawSettings()).toMatchObject({ model: "prov/plain-levels", reasoning: "xhigh" });
+
+	// Under inherit the level comes from the session, so that is where the warning
+	// points — and it still fires when the model is picked.
+	writeRawSettings({ model: "session" });
+	const inheritedCtx = makeCtx({ sessionId: "unsupported-inherited", model, available: [model], thinkingLevel: "xhigh" });
+	(inheritedCtx.ctx as Any).mode = "tui";
+	(inheritedCtx.ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", inheritedCtx.ctx);
+	expect(settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "thinkingHeadroom").label)
+		.toBe("Thinking room (xhigh · inherited)");
+	// Only the change itself may speak: a warning emitted earlier would satisfy a
+	// bare `some`, so count what the action adds.
+	const before = inheritedCtx.notifications.length;
+	settingsListCalls.at(-1)!.onChange("model", "prov/plain-levels   [64k ctx]");
+	const added = inheritedCtx.notifications.slice(before);
+	// Exactly two lines: the usual confirmation and the substitution warning.
+	expect(added).toHaveLength(2);
+	expect(added[0]!.message).toBe("Summarization will be performed by prov/plain-levels");
+	expect(added[1]!.message).toContain('thinking "xhigh" is inherited from the session');
+	expect(added[1]!.message).toContain("change it with /thinking");
+	// Inheriting means the level is not ours to store: the file gets the model only.
+	expect(readRawSettings()).toEqual({ model: "prov/plain-levels" });
 });
 
 test("an explicit maxOutputTokens keeps no thinking headroom, and says so", async () => {
@@ -550,7 +607,7 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 
 	await command.handler("", ctx);
 
-	const call = settingsListCalls.at(-1);
+	let call = settingsListCalls.at(-1);
 	expect(call).toBeDefined();
 	const items = call!.items;
 	expect(items.map((i: Any) => i.id)).toEqual([
@@ -571,15 +628,22 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 	expect(byId("replyCap").currentValue).toBe("auto");
 	expect(byId("charsPerToken").currentValue).toBe("3 (default)");
 
-	// Thinking starts at inherit and offers only levels the model supports
-	// (xhigh/max need an explicit thinkingLevelMap entry).
+	// Thinking starts at inherit (follow pi: the session's effective level) and
+	// offers "none" plus only the levels the model supports — xhigh/max need an
+	// explicit thinkingLevelMap entry.
 	expect(byId("thinking").currentValue).toBe("inherit");
-	expect(byId("thinking").values).toEqual(["inherit", "minimal", "low", "medium", "high"]);
+	expect(byId("thinking").values).toEqual(["inherit", "none", "minimal", "low", "medium", "high"]);
 
 	// Changing a row persists it; "inherit" removes the key instead of storing it.
 	call!.onChange("thinking", "low");
 	expect(readRawSettings()).toEqual({ model: "session", reasoning: "low" });
-	expect(notifications.some((n) => n.message.includes("Thinking effort: low"))).toBe(true);
+	expect(notifications.some((n) => n.message.includes("Thinking level: low"))).toBe(true);
+
+	// "none" means "send no level at all" and is stored, unlike inherit.
+	call = settingsListCalls.at(-1)!;
+	call.onChange("thinking", "none");
+	expect(readRawSettings()).toEqual({ model: "session", reasoning: "none" });
+	expect(notifications.some((n) => n.message.includes('Thinking level: none (no level is sent'))).toBe(true);
 
 	settingsListCalls.at(-1)!.onChange("thinking", "inherit");
 	expect(readRawSettings()).toEqual({ model: "session" });
@@ -632,13 +696,19 @@ test("budget rows are editable: a number is stored, auto clears it, junk is refu
 	// chars-per-token is a ratio, not an integer, and thinking room accepts 0.
 	change("charsPerToken", "3.5");
 	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5 });
-	// The thinking reserve belongs to one level: with no level stored it lands in
-	// the "inherit" slot, and the row says so.
+	// With inherit and no session level known, nothing is sent: the reserve lands in
+	// the "inherit" slot, and the row says the level is inherited (not "none", which
+	// is a different intent).
 	change("thinkingHeadroom", "0");
 	expect(readRawSettings()).toMatchObject({ charsPerToken: 3.5, thinkingHeadroom: { inherit: 0 } });
-	expect(row("thinkingHeadroom").label).toBe("Thinking room (inherit)");
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (no level · inherited)");
+	// "none" is an explicit choice and is written as itself.
+	change("thinking", "none");
+	expect(readRawSettings()).toMatchObject({ reasoning: "none", thinkingHeadroom: { inherit: 0 } });
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (none)");
 	// A level the model offers gives the row its own key, and "auto" clears only it.
 	change("thinking", "high");
+	expect(row("thinkingHeadroom").label).toBe("Thinking room (high)");
 	change("thinkingHeadroom", "12000");
 	expect(readRawSettings()).toMatchObject({ reasoning: "high", thinkingHeadroom: { inherit: 0, high: 12000 } });
 	expect(row("thinkingHeadroom").currentValue).toBe("12000");
@@ -667,18 +737,71 @@ test("the chunk cache is scoped by thinking effort too", async () => {
 	expect((await run("medium")).calls).toBeGreaterThan(0);
 });
 
-test("a model change never writes an inherit reasoning key into the file", async () => {
-	// "off" is normalized to inherit on read; writing it back would materialize a
-	// key the user never chose, on the most common action (picking a model).
-	writeRawSettings({ model: "session", reasoning: "off" });
+test("picking a model writes the intent, never an inherit key", async () => {
+	// Absent means "inherit" (follow the session); writing that back would
+	// materialize a key the user never chose, on the most common action.
+	writeRawSettings({ model: "session" });
 	const available = [makeModel("prov", "summarizer", 8000)];
 	const { ctx } = makeCtx({ sessionId: "write-inherit", model: makeModel("chat", "main"), available });
 	(ctx.ui as Any).select = async (_title: string, items: string[]) =>
 		items.find((item: string) => item.startsWith("prov/summarizer"));
 
 	await command.handler("", ctx);
-
 	expect(readRawSettings()).toEqual({ model: "prov/summarizer" });
+
+	// "off" is the old spelling of "send nothing"; it survives as the explicit
+	// `none` intent, because the user did choose it.
+	writeRawSettings({ model: "session", reasoning: "off" });
+	await command.handler("", ctx);
+	expect(readRawSettings()).toEqual({ model: "prov/summarizer", reasoning: "none" });
+});
+
+test("details.budgets records the level that was sent and where it came from", async () => {
+	const model = makeModel("prov", "details-model", 16000);
+	const run = async (settings: Any, sessionId: string) => {
+		writeRawSettings({ model: "session", ...settings });
+		const { ctx } = makeCtx({ sessionId: `src-${sessionId}`, model, thinkingLevel: "medium" });
+		const result = await compactHandler(makeEvent(turns(4, `src-${sessionId}`)), ctx);
+		return result.compaction.details.budgets as Any;
+	};
+
+	// inherit: the session's level, reported as such.
+	const inherited = await run({}, "inherit");
+	expect(inherited.reasoning).toBe("medium");
+	expect(inherited.reasoningSource).toBe("session");
+
+	// none: nothing was sent, and the entry says so instead of claiming "inherit".
+	const none = await run({ reasoning: "none" }, "none");
+	expect(none.reasoning).toBe("none");
+	expect(none.reasoningSource).toBe("none");
+
+	// A fixed level is reported with its origin in the settings.
+	const fixed = await run({ reasoning: "low" }, "fixed");
+	expect(fixed.reasoning).toBe("low");
+	expect(fixed.reasoningSource).toBe("settings");
+});
+
+test("under inherit the reserve row edits the session's level", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	const model = makeModel("prov", "inherit-rows", 64000);
+	writeRawSettings({ model: "session" });
+	const { ctx } = makeCtx({ sessionId: "inherit-rows", model, available: [model], thinkingLevel: "medium" });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", ctx);
+
+	const row = () => settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "thinkingHeadroom");
+	expect(row()!.label).toBe("Thinking room (medium · inherited)");
+	// The literal, not a re-derivation of formatK: a formatting change must break this.
+	expect(row()!.currentValue).toBe("auto · 8.2k");
+
+	// The value is written under the level that will actually be sent.
+	settingsListCalls.at(-1)!.onChange("thinkingHeadroom", "9000");
+	expect(readRawSettings()).toMatchObject({ thinkingHeadroom: { medium: 9000 } });
+	expect(row()!.currentValue).toBe("9000");
 });
 
 test("usage is split: accepted replies stay separate from discarded ones", async () => {

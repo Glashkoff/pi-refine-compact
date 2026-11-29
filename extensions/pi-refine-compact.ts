@@ -45,8 +45,9 @@
  *   summaryCeilingTokens  when the accumulated summary exceeds this, it is compressed
  *   thinkingHeadroom    reserve kept for thinking, per level ({"high": 16384}; the
  *                       "inherit" key covers the no-level case)
- *   reasoning           thinking effort; a level the model cannot run is clamped at
- *                       compaction time and announced
+ *   reasoning           thinking level: "inherit" (default — the session's current
+ *                       effective level, as stock compaction sends it), "none"
+ *                       (send no level), or a fixed level, clamped at compaction
  *   charsPerToken       chars-per-token estimate for your typical conversation language
  *
  * If the summarization model is unavailable — fails with an error as usual.
@@ -149,32 +150,31 @@ function parseSettings(raw: unknown, warn: (msg: string) => void): CompactorSett
 		if (r[key] !== undefined && parsed === undefined) warn(`${key}: expected a non-negative integer — ignoring (auto)`);
 		if (parsed !== undefined) out[key] = parsed;
 	}
+	// `reasoning` holds an intent or a level name: `inherit` (the default, kept as
+	// absence), `none` (send nothing), or a level pi or the provider knows.
 	const reasoning = r.reasoning;
-	// "inherit", null and "off" all mean "send no level" — normalize them to one
-	// value so the file and the settings list never show a false choice.
 	const parseLevel = (value: unknown, key: string): string | undefined => {
-		if (value === null) return undefined;
 		if (typeof value !== "string") {
-			warn(`${key}: expected a thinking level name — ignoring (auto: inherit)`);
+			warn(`${key}: expected "inherit", "none" or a thinking level name — ignoring (inherit)`);
 			return undefined;
 		}
 		const level = value.trim().toLowerCase();
-		if (!level || level === REASONING_INHERIT || level === "off") return undefined;
+		if (!level || level === REASONING_INHERIT) return undefined;
+		if (level === REASONING_NONE || level === "off") return REASONING_NONE;
 		// Shape only, deliberately: the level names come from pi-ai and the
 		// provider, so this build cannot own the list. A name nobody supports is
 		// caught at compaction time by clampThinkingLevel, with a warning — the
 		// alternative, a hardcoded list here, would silently drop a level that a
 		// newer pi knows and this file legitimately stores.
 		if (/^[a-z][a-z0-9_-]*$/.test(level)) return level;
-		warn(`${key}: "${value}" is not a level name — ignoring (auto: inherit)`);
+		warn(`${key}: "${value}" is not a thinking level name — ignoring (inherit)`);
 		return undefined;
 	};
-	if (reasoning === null || reasoning === "off") out.reasoning = REASONING_INHERIT;
-	else if (typeof reasoning === "string") {
-		const level = parseLevel(reasoning, "reasoning");
-		out.reasoning = level ?? REASONING_INHERIT;
+	if (reasoning === null || reasoning === "off") {
+		// Old spellings of "send nothing": the intent is preserved, the spelling is not.
+		out.reasoning = REASONING_NONE;
 	} else if (reasoning !== undefined) {
-		warn(`reasoning: expected a thinking level name — ignoring (auto: inherit)`);
+		out.reasoning = parseLevel(reasoning, "reasoning") ?? REASONING_INHERIT;
 	}
 	// Reserve per level. A single number is the shape of the unreleased builds:
 	// it applied to whatever level was in effect, so bind it to the stored level.
@@ -235,8 +235,8 @@ function writeSettings(s: CompactorSettings): void {
 	// is dropped rather than stored as `{}`.
 	if (s.thinkingHeadroom && Object.keys(s.thinkingHeadroom).length > 0) out.thinkingHeadroom = s.thinkingHeadroom;
 	if (s.charsPerToken !== undefined) out.charsPerToken = s.charsPerToken;
-	// "inherit" is the absence of a choice: writing it would put a key in the file
-	// that the user never picked (a model change would do it on every run).
+	// `inherit` is the absence of a choice and stays out of the file; `none` and an
+	// explicit level are choices and are written.
 	if (s.reasoning !== undefined && s.reasoning !== REASONING_INHERIT) out.reasoning = s.reasoning;
 	writeFileSync(settingsPath(), `${JSON.stringify(out, null, 2)}\n`, "utf-8");
 }
@@ -387,22 +387,35 @@ const VIRTUAL_MODEL_API = "pi-virtual";
 /** `settings.model` value that refines with the session's current model. */
 const SESSION_MODEL_MARKER = "session";
 
-/** `settings.reasoning` value meaning "send no thinking level" (provider default).
- * `null` and `"off"` normalize to it: all three mean the same request. */
+/** `settings.reasoning` values that are not a level name.
+ *
+ * `inherit` (the default, stored as absence) means pi's own rule for summarization:
+ * send the session's current effective thinking level, exactly as stock compaction
+ * does. `none` means send no thinking level at all, so the provider's own default
+ * applies — the behaviour of builds before this option existed, now explicit.
+ * `null` and `"off"` are the old spellings of "send nothing" and normalize to `none`. */
 const REASONING_INHERIT = "inherit";
+const REASONING_NONE = "none";
 
-/** The level a settings object names, when it names one at all. */
+/** The level a settings object names explicitly, when it names one at all. `inherit`
+ * and `none` are intents, not levels, so they answer `undefined`. */
 function storedLevel(s: CompactorSettings): string | undefined {
 	const level = s.reasoning?.trim().toLowerCase();
-	if (!level || level === REASONING_INHERIT || level === "off") return undefined;
+	if (!level || level === REASONING_INHERIT || level === REASONING_NONE || level === "off") return undefined;
 	return level;
+}
+
+/** The reserve key an intent owns: the named level, or the "inherit" slot for the
+ * no-level case (`none`, and `inherit` on a session that runs no thinking level). */
+function reserveKey(level: string | undefined): string {
+	return level ?? REASONING_INHERIT;
 }
 
 /** Reserve for one level: the user's entry, else the built-in estimate, else the
  * base reserve for a level this build has never heard of. `known` says whether the
  * number came from an estimate, so callers can tell "default" apart from "guessed". */
 function headroomFor(s: CompactorSettings, level: string | undefined): { tokens: number; explicit: boolean; known: boolean } {
-	const explicit = s.thinkingHeadroom?.[level ?? REASONING_INHERIT];
+	const explicit = s.thinkingHeadroom?.[reserveKey(level)];
 	if (explicit !== undefined) return { tokens: explicit, explicit: true, known: true };
 	if (!level) return { tokens: DEFAULTS.thinkingHeadroom, explicit: false, known: true };
 	const builtin = (DEFAULTS.thinkingHeadroomByLevel as Record<string, number>)[level];
@@ -556,6 +569,9 @@ class NumberSubmenu extends Container {
 
 interface SettingsViewDeps {
 	sessionLabel: string;
+	/** The session's current effective thinking level (`ctx.thinkingLevel`), i.e. the
+	 * level `inherit` would send — and the one its reserve is sized for. */
+	sessionLevel: string | undefined;
 	available: CatalogModel[];
 	/** The summarizer these settings would run on, or undefined for native mode. */
 	resolveModel(settings: CompactorSettings): CatalogModel | undefined;
@@ -627,23 +643,35 @@ class CompactSettingsView extends Container {
 		this.modelRefs = new Map<string, string | null>(labels.map((label, i) => [label, refs[i] ?? null]));
 		if (known === -1 && s.model) this.modelRefs.set(modelValue, s.model);
 
-		// Only levels the model actually supports are offered; "off" is folded into
-		// "inherit" (both send no level), so the row never shows a false choice.
+		// Only levels the model actually supports are offered; "off" is dropped because
+		// `none` below states the intent ("send nothing") more precisely, so the row
+		// never shows two entries that mean the same thing.
 		const levels = model && model.reasoning !== false
 			? getSupportedThinkingLevels(model).filter((level) => level !== "off")
 			: [];
 		const thinking = s.reasoning ?? REASONING_INHERIT;
-		// The reserve row belongs to one level, so it says which: the stored level
-		// (what the user picked, even if this model cannot run it) is the key both
-		// for reading the value and for writing it back.
-		const level = storedLevel(s);
-		const reserve = headroomFor(s, level);
-		const supported = level === undefined || levels.includes(level as (typeof levels)[number]);
+		const chosen = storedLevel(s);
+		// `inherit` sends the session's current effective level, so the reserve that
+		// applies is the one for that level — the same level pi would send. `none`
+		// and an `off` session send nothing, which uses the "inherit" reserve slot.
+		const inherited = s.reasoning === undefined || s.reasoning === REASONING_INHERIT;
+		const sessionLevel = this.deps.sessionLevel && this.deps.sessionLevel !== "off" ? this.deps.sessionLevel : undefined;
+		const effective = s.reasoning === REASONING_NONE ? undefined : chosen ?? (inherited ? sessionLevel : undefined);
+		const reserve = headroomFor(s, effective);
+		const supported = chosen === undefined || levels.includes(chosen as (typeof levels)[number]);
 		const reserveValue = reserve.explicit
 			? String(reserve.tokens)
 			: reserve.known
 				? `auto · ${formatK(reserve.tokens)}`
 				: `default · ${formatK(reserve.tokens)} · unknown level`;
+		// The row is titled with the level it edits, and says where that level came
+		// from: a session level is shown as inherited, because that is the value pi
+		// would send and the one the reserve is sized for.
+		const reserveTitle = chosen
+			? chosen
+			: inherited
+				? sessionLevel ? `${sessionLevel} · inherited` : "no level · inherited"
+				: REASONING_NONE;
 
 		this.items = [
 			{
@@ -662,18 +690,21 @@ class CompactSettingsView extends Container {
 				id: ROW.thinking,
 				label: "Thinking",
 				description: model
-					? `Thinking effort for summarizer calls. "inherit" sends no level — the provider default, exactly as before this setting existed.${supported ? "" : ` "${level}" is stored but this model does not support it; compaction will use the nearest level it does.`}`
-					: "Thinking effort for summarizer calls. Pick a summarizer model first: without one, no level is sent.",
+					? `Thinking level for summarizer calls. "inherit" follows the session's current effective thinking level, exactly as pi's stock compaction does${sessionLevel ? ` — right now that is "${sessionLevel}"` : " — the session runs no thinking level, so nothing is sent"}. "none" sends no level at all, so the provider's own default applies (the behaviour before this setting existed).${supported ? "" : ` "${chosen}" is stored but this model does not support it; compaction will use the nearest level it does.`}`
+					: `Thinking level for summarizer calls. Pick a summarizer model first: without one, nothing is sent${sessionLevel ? ` (the session runs "${sessionLevel}")` : ""}.`,
 				currentValue: thinking,
+				// Order mirrors intent: follow pi, then send nothing, then a fixed level.
 				// A stored level the model cannot run must stay in the list: SettingsList
 				// shows the selection by value, so dropping it would make the row display
 				// nothing at all while the file still holds that level.
-				values: supported ? [REASONING_INHERIT, ...levels] : [REASONING_INHERIT, level as string, ...levels],
+				values: supported
+					? [REASONING_INHERIT, REASONING_NONE, ...levels]
+					: [REASONING_INHERIT, REASONING_NONE, chosen as string, ...levels],
 			},
 			// Budget rows: Enter opens the shared numeric editor; "auto" clears the
 			// override, so the displayed value falls back to the derived formula.
-			this.numericRow(ROW.thinkingHeadroom, `Thinking room (${thinking})`,
-				`Thinking and the visible summary share the reply cap. The reserve belongs to one level: auto follows that level (minimal ~1k … max ~32k, from pi's own estimates), and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis while no level is sent.${supported ? "" : ` "${level}" is not supported by this model — compaction will use the nearest level it supports, with that level's reserve.`}`,
+			this.numericRow(ROW.thinkingHeadroom, `Thinking room (${reserveTitle})`,
+				`Thinking and the visible summary share the reply cap, so part of the reply is reserved before the model starts thinking. The reserve belongs to one level: auto uses pi's estimate for the level actually sent (minimal ~1k … max ~32k), and ${formatK(DEFAULTS.thinkingHeadroom)} is the basis when no level is sent.${supported ? "" : ` "${chosen}" is not supported by this model — compaction will use the nearest level it supports, with that level's reserve.`}`,
 				reserveValue,
 				reserve.explicit ? String(reserve.tokens) : "auto"),
 			this.numericRow(ROW.replyCap, "Reply cap",
@@ -727,13 +758,17 @@ class CompactSettingsView extends Container {
 				return;
 			}
 			case ROW.thinking: {
+				// `inherit` is the default and stays out of the file; `none` and a level
+				// are choices and are written as themselves.
 				next.reasoning = value === REASONING_INHERIT ? undefined : value;
 				this.settings = next;
 				this.deps.save(next);
 				this.deps.notify(
 					value === REASONING_INHERIT
-						? "Thinking effort: inherit (the provider default — no level is sent)"
-						: `Thinking effort: ${value}`,
+						? `Thinking level: inherit (the session's current effective level${this.deps.sessionLevel ? ` — "${this.deps.sessionLevel}"` : ""})`
+						: value === REASONING_NONE
+							? "Thinking level: none (no level is sent — the provider's own default applies)"
+							: `Thinking level: ${value}`,
 				);
 				this.reload(id);
 				return;
@@ -743,10 +778,12 @@ class CompactSettingsView extends Container {
 				if (!spec) return;
 				const parsed = parseNumericInput(spec.kind, value);
 				if (parsed === undefined) return; // the editor rejects, this is the backstop
-				// The reserve row writes one entry, keyed by the level it belongs to
-				// ("inherit" covers the no-level case), and "auto" deletes just that one.
+				// The reserve row writes one entry, keyed by the level actually sent:
+				// for `inherit` that is the session's current effective level, and the
+				// "inherit" slot covers `none` (and a session running no level).
 				if (spec.field === "thinkingHeadroom") {
-					const key = storedLevel(next) ?? REASONING_INHERIT;
+					const inheritedLevel = this.deps.sessionLevel === "off" ? undefined : this.deps.sessionLevel;
+					const key = reserveKey(storedLevel(next) ?? (next.reasoning === REASONING_NONE ? undefined : inheritedLevel));
 					const map = { ...(next.thinkingHeadroom ?? {}) };
 					if (parsed === "auto") delete map[key];
 					else map[key] = parsed;
@@ -779,18 +816,24 @@ class CompactSettingsView extends Container {
 		this.list = list;
 	}
 
-	/** A stored level the chosen model cannot run is clamped at compaction time, so
-	 * the substitution is announced where the model is chosen rather than hours
-	 * later in a run. Silence when the level is supported — a warning on every
-	 * model change would be noise. */
+	/** A level the chosen model cannot run is clamped at compaction time, so the
+	 * substitution is announced where the model is chosen rather than hours later in
+	 * a run. The level may come from the settings or — under `inherit` — from the
+	 * session, and the message names the place to change it. Silence when it is
+	 * supported: a warning on every model change would be noise. */
 	private warnIfLevelUnsupported(next: CompactorSettings, where: string): void {
-		const level = storedLevel(next);
+		const stored = storedLevel(next);
+		const inherited = stored === undefined && next.reasoning !== REASONING_NONE;
+		const sessionLevel = this.deps.sessionLevel === "off" ? undefined : this.deps.sessionLevel;
+		const level = stored ?? (inherited ? sessionLevel : undefined);
 		if (!level) return;
 		const model = this.deps.resolveModel(next);
 		if (!model || model.reasoning === false) return;
 		if (getSupportedThinkingLevels(model).includes(level as ModelThinkingLevel)) return;
 		this.deps.notify(
-			`pi-refine-compact: thinking "${level}" isn't supported by ${where} — compaction will use the nearest supported level until you pick another in /compact-model`,
+			inherited
+				? `pi-refine-compact: thinking "${level}" is inherited from the session and isn't supported by ${where} — compaction will use the nearest supported level; change it with /thinking`
+				: `pi-refine-compact: thinking "${level}" isn't supported by ${where} — compaction will use the nearest supported level until you pick another in /compact-model`,
 		);
 	}
 }
@@ -848,6 +891,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 					current,
 					{
 						sessionLabel,
+						sessionLevel: ctx.thinkingLevel,
 						available,
 						resolveModel,
 						save: (next) => writeSettings(next),
@@ -933,19 +977,26 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		// the explicit setting. Auto: 80% of reserveTokens with a 2048 floor —
 		// clamped to the headroom the chunk leaves in the summarizer's window
 		// (hard ceiling wins when even the floor does not fit).
-		// Explicit thinking effort. "inherit" (the default) sends nothing at all,
-		// so a summarizer that never configured this keeps the provider default —
-		// exactly the behaviour that shipped in 0.2.1.
-		const requested = settings.reasoning && settings.reasoning !== REASONING_INHERIT
-			? (settings.reasoning as ModelThinkingLevel)
-			: undefined;
-		let reasoning: ModelThinkingLevel | undefined;
+		// Thinking effort, three intents: `inherit` (default) sends the session's
+		// current effective level, exactly as stock compaction does — pi's own rule
+		// in createSummarizationOptions; `none` sends no level at all, so the
+		// provider's own default applies; anything else is the level to send. The
+		// session level is captured once, here, so a level change mid-run cannot
+		// alter a request that is already in flight.
+		const sessionLevel = ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined;
+		const requested = settings.reasoning === REASONING_NONE
+			? undefined
+			: storedLevel(settings) ?? sessionLevel;
+		const levelOrigin: "settings" | "session" | "none" = settings.reasoning === REASONING_NONE
+			? "none"
+			: storedLevel(settings) ? "settings" : "session";
 		// The settings may name a level this build has never heard of (pi ships new
-		// ones), so the cast above is a promise we cannot keep at compile time:
-		// clampThinkingLevel is what actually decides, using the model's real list.
+		// ones), so the cast is a promise the compiler cannot keep: clampThinkingLevel
+		// is what actually decides, using the model's real list.
+		let reasoning: ModelThinkingLevel | undefined;
 		let clampedFrom: string | undefined;
 		if (requested) {
-			const clamped = clampThinkingLevel(model, requested);
+			const clamped = clampThinkingLevel(model, requested as ModelThinkingLevel);
 			// The message needs the reserve, which is only known below — remember the
 			// mismatch and report it once both numbers exist.
 			if (clamped !== requested) clampedFrom = requested;
@@ -968,8 +1019,13 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		const reserve = headroomFor(settings, reasoning);
 		const headroom = reserve.tokens;
 		if (clampedFrom) {
+			// Say where the level came from: an inherited level is changed in pi
+			// (/thinking), a chosen one in our own settings list.
+			const origin = levelOrigin === "session"
+				? "inherited from the session — change it with /thinking"
+				: "set in /compact-model — change it there";
 			ctx.ui.notify(
-				`pi-refine-compact: thinking "${clampedFrom}" is not supported by ${resolvedRef} — using "${reasoning ?? "no level"}" and its own reserve (${headroom} tokens); change the level in /compact-model`,
+				`pi-refine-compact: thinking "${clampedFrom}" (${origin}) is not supported by ${resolvedRef} — using "${reasoning ?? "no level"}" and its own reserve (${headroom} tokens)`,
 				"warning",
 			);
 		}
@@ -1041,7 +1097,10 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 			resolvedRef,
 			maxPromptTokens,
 			maxTokens,
-			reasoning ?? (requested ? "no-level" : REASONING_INHERIT),
+			// Keyed by what is sent: a clamped level, or the single "no level" case that
+			// `none` and a session running no level share — identical requests, identical
+			// cache entries.
+			reasoning ?? "no-level",
 			accCeiling,
 			charsPerToken,
 		].join("|");
@@ -1371,7 +1430,11 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 						maxOutputTokens: maxTokens,
 						visibleOutputTokens: visibleTokens,
 						thinkingHeadroom: headroom,
-						reasoning: reasoning ?? REASONING_INHERIT,
+						// The level actually sent (never a level name when nothing was
+						// sent) and where it came from, so a file saying `reasoning: "none"`
+						// cannot look like an ignored "inherit" in the post-mortem.
+						reasoning: reasoning ?? REASONING_NONE,
+						reasoningSource: levelOrigin,
 						summaryCeilingTokens: accCeiling,
 						charsPerToken,
 					},

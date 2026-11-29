@@ -7,12 +7,15 @@ Notable changes per version (Keep a Changelog format, SemVer).
 
 ### Added
 
-- **Thinking effort for the summarizer.** `/compact-model` gained a **Thinking**
-  row: `inherit` (the default — no level is sent, exactly as in 0.2.1) or any
-  level the chosen model supports, resolved with pi's own clamping and announced
-  when a level has to be substituted. The reply cap grows by a per-level reserve,
-  because thinking and the written summary share one budget. Originally proposed
-  by CloudedQuartz in [#2](https://github.com/Glashkoff/pi-refine-compact/pull/2).
+- **Thinking level for the summarizer.** `/compact-model` gained a **Thinking**
+  row with three kinds of value: `inherit` (the default — send the session's
+  current effective level, exactly as pi's stock compaction does), `none` (send
+  no level at all, so the provider's own default applies — the behaviour of
+  0.2.1, now an explicit choice), and any level the chosen model supports,
+  resolved with pi's own clamping and announced when a level has to be
+  substituted. The reply cap grows by a per-level reserve, because thinking and
+  the written summary share one budget. Originally proposed by CloudedQuartz in
+  [#2](https://github.com/Glashkoff/pi-refine-compact/pull/2).
 - **Settings list.** `/compact-model` is now a flat native settings list (pi's
   own `SettingsList`): model, thinking effort and the budget rows in one place,
   every row stating where its value comes from. Outside interactive TUI mode the
@@ -34,6 +37,10 @@ Notable changes per version (Keep a Changelog format, SemVer).
 - **Minimum pi is 1.7.0** (`peerDependencies`): the settings list is built from
   `pi-tui`'s `SettingsList` and `ctx.ui.custom`, which older versions do not
   provide.
+- **A file without `reasoning` now means "follow the session"**, not "send
+  nothing": stock pi compaction sends the session's current effective thinking
+  level, and `inherit` now means the same. The previous behaviour is available
+  as `reasoning: "none"`, and `"off"`/`null` are read as that spelling.
 
 ### Fixed
 
