@@ -532,6 +532,16 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 	// The Model row maps its display string back to a saved ref.
 	const modelRow = settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "model");
 	expect(modelRow.currentValue).toContain("session");
+
+	// Choosing a model in the submenu must persist it: SettingsList hands the
+	// selection back as the label it stored, not as a ref.
+	const catalogLabel = "prov/summarizer-model   [64k ctx]";
+	// The label the submenu would return for that catalog entry.
+	settingsListCalls.at(-1)!.onChange("model", catalogLabel);
+	expect(readRawSettings()).toMatchObject({ model: "prov/summarizer-model" });
+	// And the rebuilt row reflects the saved ref instead of snapping back.
+	expect(settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "model").currentValue)
+		.toBe("prov/summarizer-model   [64k ctx]  ← current summarizer");
 });
 
 test("budget rows are editable: a number is stored, auto clears it, junk is refused", async () => {

@@ -517,7 +517,7 @@ class CompactSettingsView extends Container {
 	) {
 		super();
 		this.listTheme = settingsListTheme(theme);
-		this.addChild(new Text(theme.fg("accent", "pi-refine-compact · settings"), 0, 0));
+		this.addChild(new Text(theme.fg("accent", "pi-refine-compact · settings · changes are saved immediately"), 0, 0));
 		this.addChild(new Spacer(1));
 		this.list = this.buildList(ROW.model);
 		this.addChild(this.list);
@@ -553,7 +553,12 @@ class CompactSettingsView extends Container {
 		const { labels, refs } = buildModelChoices(s, this.deps.available, this.deps.sessionLabel);
 		const known = refs.findIndex((ref) => (ref ?? null) === (s.model ?? null));
 		const modelValue = known !== -1 ? (labels[known] as string) : s.model ? `${s.model} (not in catalog)` : (labels[0] as string);
-		this.modelRefs = new Map<string, string | null>([[modelValue, s.model ?? null]]);
+		// Every label maps to its ref: SettingsList hands the selection back as the
+		// label string it stored, so a map holding only the current one silently
+		// dropped any other choice (the row looked switched, the file kept the old
+		// model, and the next rebuild snapped the display back).
+		this.modelRefs = new Map<string, string | null>(labels.map((label, i) => [label, refs[i] ?? null]));
+		if (known === -1 && s.model) this.modelRefs.set(modelValue, s.model);
 
 		// Only levels the model actually supports are offered; "off" is folded into
 		// "inherit" (both send no level), so the row never shows a false choice.
@@ -603,7 +608,7 @@ class CompactSettingsView extends Container {
 				"auto = min(35% of the summarizer window, 50% of the prompt cap).",
 				s.summaryCeilingTokens !== undefined ? String(s.summaryCeilingTokens) : model ? `auto · ${formatK(autoCeiling)}` : "auto"),
 			this.numericRow(ROW.charsPerToken, "Chars/token",
-				"Chars-per-token estimate for your conversation language — lower for CJK, raise for English.",
+				"Symbols per token (not tokens per symbol): ~4 for English prose, ~2.4 for Cyrillic with JSON wrappers, ~1.5–2 for CJK. Any number ≥ 1 — decimals are fine.",
 				s.charsPerToken !== undefined ? String(s.charsPerToken) : `${DEFAULTS.charsPerToken} (default)`),
 		];
 	}
