@@ -36,9 +36,9 @@
     "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-agent-core": "*"
+    "@earendil-works/pi-coding-agent": ">=1.7.0",
+    "@earendil-works/pi-ai": ">=1.7.0",
+    "@earendil-works/pi-agent-core": ">=1.7.0"
   },
   "pi": {
     "extensions": [

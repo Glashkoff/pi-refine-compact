@@ -12,6 +12,8 @@ Instead of one giant summarization call on the session model, the history is cut
 pi install npm:pi-refine-compact
 ```
 
+Requires pi **1.7.0 or newer** (`peerDependencies`): the settings list is built from `pi-tui`'s `SettingsList` and `ctx.ui.custom`, which older versions do not provide.
+
 Alternative — install straight from the git source:
 
 ```sh
@@ -45,7 +47,7 @@ Every field is optional. An omitted field means **auto** — a formula derived f
 | `maxPromptTokens` | int ≥ 0 | `min(32000, 0.5 × summarizer ctx)` | Hard cap on one summarizer request; a larger chunk is split preemptively |
 | `maxOutputTokens` | int ≥ 0 | `min(max(2048, 0.8 × reserveTokens) + thinking room, sumCtx − maxPromptTokens − ~1000, model.maxTokens)` | `maxTokens` for summarizer calls: the visible budget plus the thinking room, clamped by the free headroom and the model's own limit. An explicit setting is used as-is — no thinking room is added on top, and a warning says so when a level is set |
 | `thinkingHeadroom` | int ≥ 0 | per level: `minimal 1024`, `low 2048`, `medium 8192`, `high 16384`, `xhigh`/`max` 32768; `8192` while no level is sent (`inherit`) | Tokens reserved for thinking inside the reply cap. Thinking shares `maxTokens` with the visible summary, so this is what keeps the reply from being starved. No floor is applied: `0` is a valid choice |
-| `summaryCeilingTokens` | int ≥ 0 | `min(0.35 × summarizer ctx, 0.5 × maxPromptTokens)` | When the accumulated summary exceeds this, the checkpoint itself is compressed |
+| `summaryCeilingTokens` | int ≥ 0 | `min(0.35 × summarizer ctx, 0.5 × maxPromptTokens, 0.6 × visible reply)` | When the accumulated summary exceeds this, the checkpoint itself is compressed. Measured against what the model can actually write — the thinking room inside `maxTokens` produces no summary text, so it is not counted. An explicit value is used as-is; when it is above what one reply can carry (60% of the visible reply), a warning names both numbers |
 | `charsPerToken` | number ≥ 1 | `3` | Chars-per-token estimate for your typical conversation language (see below) |
 | `reasoning` | thinking level \| `"inherit"` \| `"off"` \| `null` | `"inherit"` | Thinking effort for summarizer calls (shares the reply cap with the visible summary). `"inherit"`, `"off"` and `null` all mean *send no level* — the provider default, so nothing changes until you pick a level here or in the settings list. An explicit level is resolved to the nearest one the model supports (warns on change). |
 
@@ -82,6 +84,15 @@ Chunk sizes are estimated from character counts. The default `3` is tuned for Cy
 See [DESIGN.md](docs/DESIGN.md) for the full algorithm — budget derivation, chunking, the refine loop, resilience, and the char-based sizing rationale.
 See [CHANGELOG.md](CHANGELOG.md) for notable changes per version.
 
+### What a compaction reports
+
+Every `/compact` (and every auto-compaction) writes one entry whose token usage can be read two ways:
+
+- `usage` — every summarizer call the run made. This is what pi's own accounting adds to the session.
+- `details.usageAccepted` / `details.usageDiscarded` — the same total split by outcome. **Accepted** means the reply's text became the new running summary. **Discarded** means tokens were paid for and the text was thrown away: a reply cut off at the output limit (including one that was never retried), a provider error or abort, an empty reply.
+
+`usageAccepted + usageDiscarded` equals `usage` by construction, so `usageDiscarded` is the retry bill: it is the first number to look at when a compaction felt expensive. A reply served from the chunk cache costs nothing and appears in neither figure. A cancelled run throws instead of writing an entry, so an interrupted compaction records nothing at all.
+
 ### Trade-offs and limitations
 
 This approach trades off latency, precision, and token efficiency for cheaper main-model usage and long-history compression on small/cheap summarizers. It works best when the summarizer is significantly less expensive than the main model.
@@ -106,7 +117,7 @@ This approach trades off latency, precision, and token efficiency for cheaper ma
 
 ## Compatibility
 
-Built and type-checked against `@earendil-works/pi-coding-agent` **0.87.x**. pi is 0.x — the `session_before_compact` hook and `modelRegistry` API may change in minor releases; pin the install ref if stability matters.
+Built and type-checked against `@earendil-works/pi-coding-agent` **1.7.0**, the minimum this package declares in `peerDependencies`. The `session_before_compact` hook, the `modelRegistry` API and the TUI components this extension builds on (`SettingsList`, `ctx.ui.custom`) are pi's extension surface and may change in minor releases; pin the install ref if stability matters.
 
 ## License
 

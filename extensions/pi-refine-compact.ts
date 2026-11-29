@@ -605,7 +605,7 @@ class CompactSettingsView extends Container {
 				`auto = min(${formatK(DEFAULTS.maxPromptTokens)}, 50% of the summarizer window).`,
 				s.maxPromptTokens !== undefined ? String(s.maxPromptTokens) : model ? `auto · ${formatK(autoPrompt)}` : "auto"),
 			this.numericRow(ROW.ceiling, "Ceiling",
-				"auto = min(35% of the summarizer window, 50% of the prompt cap).",
+				"auto = min(35% of the summarizer window, 50% of the prompt cap, 60% of the reply the summarizer can actually write). The last term needs reserveTokens, so it is applied at compaction time — the number shown here can end up lower.",
 				s.summaryCeilingTokens !== undefined ? String(s.summaryCeilingTokens) : model ? `auto · ${formatK(autoCeiling)}` : "auto"),
 			this.numericRow(ROW.charsPerToken, "Chars/token",
 				"Symbols per token (not tokens per symbol): ~4 for English prose, ~2.4 for Cyrillic with JSON wrappers, ~1.5–2 for CJK. Any number ≥ 1 — decimals are fine.",
@@ -851,7 +851,19 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		// counts, not the requested one); "inherit" sends nothing, so it keeps the
 		// base hedge for whatever the provider does on its own. An explicit
 		// thinkingHeadroom overrides either default without a floor — 0 is a choice.
-		const headroom = settings.thinkingHeadroom ?? (reasoning ? DEFAULTS.thinkingHeadroomByLevel[reasoning] : DEFAULTS.thinkingHeadroom);
+		// The table is typed for today's levels: a level added by a newer pi-ai
+		// would index to undefined, and visibleTokens + undefined is NaN, which a
+		// provider rejects as a bad request. Fall back to the base reserve and say
+		// so, because the numbers in `details.budgets` then stop matching the level.
+		const knownLevel = reasoning !== undefined && reasoning in DEFAULTS.thinkingHeadroomByLevel;
+		const levelHeadroom = reasoning ? DEFAULTS.thinkingHeadroomByLevel[reasoning] : DEFAULTS.thinkingHeadroom;
+		const headroom = settings.thinkingHeadroom ?? (Number.isFinite(levelHeadroom) ? levelHeadroom : DEFAULTS.thinkingHeadroom);
+		if (settings.thinkingHeadroom === undefined && reasoning && !knownLevel) {
+			ctx.ui.notify(
+				`pi-refine-compact: thinking level "${reasoning}" is unknown to this extension — reserving ${headroom} tokens for thinking, so answers may be shorter than usual. Exact value: /compact-model → Thinking room`,
+				"warning",
+			);
+		}
 		const maxTokens =
 			settings.maxOutputTokens ??
 			Math.min(maxTokensHardCeiling, modelMaxTokens, visibleTokens + headroom);
@@ -884,11 +896,22 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		// deliberate single knob, do not diverge. E.g. a 1M-ctx summarizer
 		// previously yielded accCeiling 16000 > maxTokens 13107 — guaranteed caps.
 		const accReplyFraction = 0.6;
-		const accCeiling = settings.summaryCeilingTokens ?? Math.min(
+		const visibleReplyCeiling = Math.floor(visibleTokens * accReplyFraction);
+		const autoCeiling = Math.min(
 			Math.floor(sumCtx * DEFAULTS.summaryCeilingFraction),
 			Math.floor(maxPromptTokens * 0.5),
-			Math.floor(visibleTokens * accReplyFraction),
+			visibleReplyCeiling,
 		);
+		// An explicit ceiling is the user's call and is never clamped — but a value
+		// above what one answer can carry defeats the reason the ceiling exists, so
+		// say so once per run instead of letting it surface as a cut-off reply.
+		const accCeiling = settings.summaryCeilingTokens ?? autoCeiling;
+		if (settings.summaryCeilingTokens !== undefined && settings.summaryCeilingTokens > visibleReplyCeiling) {
+			ctx.ui.notify(
+				`pi-refine-compact: summaryCeilingTokens ${settings.summaryCeilingTokens} is above the ${visibleReplyCeiling}-token answer limit — a reply carrying this summary will be cut off and the update may fail; value used as-is`,
+				"warning",
+			);
+		}
 		// Chars-per-token estimate for this conversation's language (see
 		// approxTokensOfChars). Default 3: tuned for Cyrillic prose + JSON wrappers.
 		const charsPerToken = settings.charsPerToken ?? DEFAULTS.charsPerToken;
