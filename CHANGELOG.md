@@ -3,7 +3,7 @@
 Notable changes per version (Keep a Changelog format, SemVer).
 
 
-## [0.3.0] - unreleased
+## [0.3.0] - 2026-12-06
 
 ### Added
 
@@ -11,13 +11,13 @@ Notable changes per version (Keep a Changelog format, SemVer).
   row with three kinds of value: `inherit` (the default — send the session's
   current effective level, exactly as pi's stock compaction does), `none` (send
   no level at all, so the provider's own default applies — the behaviour of
-  0.2.1, now an explicit choice), and any level the chosen model supports,
-  resolved with pi's own clamping and announced when a level has to be
-  substituted. The reply cap grows by a per-level reserve, because thinking and
-  the written summary share one budget. Originally proposed by CloudedQuartz in
-  [#2](https://github.com/Glashkoff/pi-refine-compact/pull/2).
+  0.2.1, now an explicit choice), and any level the chosen model's definition
+  declares, resolved with pi's own clamping and announced when the definition
+  does not list it. The reply cap grows by a per-level reserve, because
+  thinking and the written summary share one budget. Originally proposed by
+  CloudedQuartz in [#2](https://github.com/Glashkoff/pi-refine-compact/pull/2).
 - **Settings list.** `/compact-model` is now a flat native settings list (pi's
-  own `SettingsList`): model, thinking effort and the budget rows in one place,
+  own `SettingsList`): model, thinking level and the budget rows in one place,
   every row stating where its value comes from. Outside interactive TUI mode the
   plain selector still works.
 - **Editable budget rows.** Enter opens a one-line editor: a number is stored as

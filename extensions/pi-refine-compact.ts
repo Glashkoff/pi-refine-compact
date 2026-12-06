@@ -5,7 +5,8 @@
  * Usage:
  *   /compact-model — summarizer settings: a flat list with the model (a submenu
  *   using pi's own picker recipe, i.e. `/model` with context sizes), the thinking
- *   effort (inherit by default) and the budget rows with their provenance. The
+ *   level (a picker: `inherit`, `none`, or a level the model declares) and the
+ *   budget rows with their provenance. The
  *   choice is persisted in $PI_CODING_AGENT_DIR/pi-refine-compact-settings.json.
  *   Settings live in $PI_CODING_AGENT_DIR/pi-refine-compact-settings.json.
  *   `null` = pi's stock compaction; `"session"` = refine with the session's
@@ -83,8 +84,8 @@ interface CompactorSettings {
 	summaryCeilingTokens?: number;
 	/** Reserve kept for thinking, keyed by level ("inherit" when no level is sent).
 	 * An absent key = the built-in estimate for that level. Keyed by level name,
-	 * not by model: the same `high` is a different effort on different
-	 * summarizers, but a per-model tree would be a config nobody reads. */
+	 * not by model: the same `high` is a different amount of thinking on
+	 * different summarizers, but a per-model tree would be a config nobody reads. */
 	thinkingHeadroom?: Record<string, number>;
 	charsPerToken?: number;
 	reasoning?: string | null;
@@ -162,7 +163,7 @@ function parseSettings(raw: unknown, warn: (msg: string) => void): CompactorSett
 		if (!level || level === REASONING_INHERIT) return undefined;
 		if (level === REASONING_NONE || level === "off") return REASONING_NONE;
 		// Shape only, deliberately: the level names come from pi-ai and the
-		// provider, so this build cannot own the list. A name nobody supports is
+		// provider, so this build cannot own the list. A name nobody declares is
 		// caught at compaction time by clampThinkingLevel, with a warning — the
 		// alternative, a hardcoded list here, would silently drop a level that a
 		// newer pi knows and this file legitimately stores.
@@ -717,7 +718,7 @@ interface SettingsViewDeps {
 
 /**
  * `/compact-model` in TUI mode: one flat SettingsList (pi's own component) with
- * the model as a submenu and the thinking effort as a cycled value. Budgets are
+ * the model as a submenu and the thinking level as a picker. Budgets are
  * shown with their provenance — explicit, `auto · <derived>`, or a plain default —
  * so the settings file never has to be opened to know what is in effect.
  */
@@ -984,7 +985,7 @@ class CompactSettingsView extends Container {
 	}
 }
 // ============================================================================
-// /compact-model command — summarizer settings (model + thinking effort)
+// /compact-model command — summarizer settings (model + thinking level)
 // ============================================================================
 
 export default function piRefineCompactExtension(pi: ExtensionAPI) {
@@ -1123,7 +1124,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		// the explicit setting. Auto: 80% of reserveTokens with a 2048 floor —
 		// clamped to the headroom the chunk leaves in the summarizer's window
 		// (hard ceiling wins when even the floor does not fit).
-		// Thinking effort, three intents: `inherit` (default) sends the session's
+		// Thinking level, three intents: `inherit` (default) sends the session's
 		// current effective level, exactly as stock compaction does — pi's own rule
 		// in createSummarizationOptions; `none` sends no level at all, so the
 		// provider's own default applies; anything else is the level to send. The
@@ -1335,7 +1336,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 						signal,
 						cacheRetention: "none",
 						sessionId: uuidv7(),
-						// Explicit effort: thinking shares maxTokens with the visible
+						// Explicit level: thinking shares maxTokens with the visible
 						// summary on every provider, so an uncontrolled default can
 						// starve the answer. Omitted for non-thinking models.
 							...(reasoning !== undefined ? { reasoning } : {}),

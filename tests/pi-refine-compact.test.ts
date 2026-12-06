@@ -400,10 +400,10 @@ test("the chunk cache is isolated by session, resolved model, and budgets", asyn
 });
 
 // ---------------------------------------------------------------------------
-// Thinking effort: explicit, validated, budgeted
+// Thinking level: explicit, validated, budgeted
 // ---------------------------------------------------------------------------
 
-test("thinking is inherit by default; an explicit level is clamped to what the model supports", async () => {
+test("thinking is inherit by default; an explicit level is clamped to what the model declares", async () => {
 	// Muse-spark shape: thinking model whose map excludes "off" (null).
 	const model = { ...makeModel("prov", "think-model", 16000), thinkingLevelMap: { off: null } };
 
@@ -479,7 +479,7 @@ test("thinking is inherit by default; an explicit level is clamped to what the m
 	const junk = makeCtx({ sessionId: "think-junk", model });
 	await compactHandler(makeEvent(turns(4, "junk")), junk.ctx);
 	expect(junk.notifications.some((n) => n.level === "warning" && n.message.includes('thinking "ultra"'))).toBe(true);
-	// Only levels the model actually supports are ever sent.
+	// Only levels the model actually declares are ever sent.
 	expect(junk.completeCalls.every((c: Any) => c.options?.reasoning === "minimal" || c.options?.reasoning === undefined)).toBe(true);
 });
 
@@ -543,7 +543,7 @@ test("a stored level the chosen model cannot run is flagged where the model is p
 	const theme = { fg: (_color: string, text: string) => text };
 	const model = makeModel("prov", "plain-levels", 64000); // no xhigh/max map
 	writeRawSettings({ model: "session", reasoning: "xhigh" });
-	const { ctx, notifications } = makeCtx({ sessionId: "unsupported-level", model, available: [model] });
+	const { ctx, notifications } = makeCtx({ sessionId: "undeclared-level", model, available: [model] });
 	(ctx as Any).mode = "tui";
 	(ctx.ui as Any).custom = async (factory: Any) => {
 		factory({}, theme, {}, () => {});
@@ -569,7 +569,7 @@ test("a stored level the chosen model cannot run is flagged where the model is p
 	// Under inherit the level comes from the session, so that is where the warning
 	// points — and it still fires when the model is picked.
 	writeRawSettings({ model: "session" });
-	const inheritedCtx = makeCtx({ sessionId: "unsupported-inherited", model, available: [model], thinkingLevel: "xhigh" });
+	const inheritedCtx = makeCtx({ sessionId: "undeclared-inherited", model, available: [model], thinkingLevel: "xhigh" });
 	(inheritedCtx.ctx as Any).mode = "tui";
 	(inheritedCtx.ctx.ui as Any).custom = async (factory: Any) => {
 		factory({}, theme, {}, () => {});
@@ -682,7 +682,7 @@ test("/compact-model opens a settings list: model, thinking and budget provenanc
 	expect(byId("charsPerToken").currentValue).toBe("3 (default)");
 
 	// Thinking starts at inherit (follow pi: the session's effective level) and
-	// offers "none" plus only the levels the model supports — xhigh/max need an
+	// offers "none" plus only the levels the model declares — xhigh/max need an
 	// explicit thinkingLevelMap entry.
 	expect(byId("thinking").currentValue).toBe("inherit · no level");
 	// The row opens a picker; `values` (cycle-on-Enter) is gone with it.
@@ -773,12 +773,12 @@ test("budget rows are editable: a number is stored, auto clears it, junk is refu
 	expect(row("thinkingHeadroom").currentValue).toBe("auto · 16.4k");
 });
 
-test("the chunk cache is scoped by thinking effort too", async () => {
+test("the chunk cache is scoped by the thinking level too", async () => {
 	const model = makeModel("prov", "reason-cache-model", 16000);
 	const messages = () => turns(6, "reas");
 	const run = async (reasoning?: string) => {
 		writeRawSettings(reasoning ? { model: "session", reasoning } : { model: "session" });
-		// Same session id, model and budgets on every run — only the effort differs.
+		// Same session id, model and budgets on every run — only the level differs.
 		const { ctx, completeCalls } = makeCtx({ sessionId: "cache-reasoning", model });
 		const result = await compactHandler(makeEvent(messages()), ctx);
 		return { calls: completeCalls.length, cacheHits: result.compaction.details.cacheHits };
@@ -789,7 +789,7 @@ test("the chunk cache is scoped by thinking effort too", async () => {
 	const cached = await run("low");
 	expect(cached.calls).toBe(0);
 	expect(cached.cacheHits).toBeGreaterThan(0);
-	// A different effort is a different scope: recomputed, not reused.
+	// A different level is a different scope: recomputed, not reused.
 	expect((await run("medium")).calls).toBeGreaterThan(0);
 });
 
