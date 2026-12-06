@@ -46,6 +46,8 @@ web_modules/
 
 # TypeScript cache
 *.tsbuildinfo
+# Machine-specific: absolute paths into the local pi install
+tsconfig.typecheck.json
 
 # Optional npm cache directory
 .npm
