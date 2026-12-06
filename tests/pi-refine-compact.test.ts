@@ -921,6 +921,52 @@ test("an undeclared level keeps its own reserve entry and the row says what is u
 	expect(row("thinking").currentValue).toBe("xhigh · not declared");
 });
 
+test("with no summarizer the row still names the session level and says nothing is sent", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	// model: null — stock compaction runs, but /compact-model still opens; the screen
+	// has to describe that state instead of pretending a summarizer exists.
+	writeRawSettings({ model: null });
+	const { ctx } = makeCtx({ sessionId: "no-summarizer", model: makeModel("chat", "main"), thinkingLevel: "medium" });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", ctx);
+
+	const row = settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "thinking");
+	// The session level is real, so it is named; the missing summarizer is why
+	// nothing would be sent, and the row says exactly that.
+	expect(row.currentValue).toBe("inherit · session medium · no summarizer");
+
+	const picker = row.submenu(row.currentValue, () => {});
+	expect(picker.render(100).join("\n")).toContain('session: "medium" — no summarizer, so nothing is sent');
+});
+
+test("a stored level on a model that declares no level at all promises no substitution", async () => {
+	const theme = { fg: (_color: string, text: string) => text };
+	// A summarizer without reasoning support declares only "off", which the picker
+	// filters out — so there is no declared level to fall back to.
+	const plain = makeModel("prov", "no-levels", 64000, "test-api", false);
+	writeRawSettings({ model: "session", reasoning: "xhigh" });
+	const { ctx } = makeCtx({ sessionId: "no-levels", model: plain, available: [plain] });
+	(ctx as Any).mode = "tui";
+	(ctx.ui as Any).custom = async (factory: Any) => {
+		factory({}, theme, {}, () => {});
+		return undefined;
+	};
+	await command.handler("", ctx);
+
+	const row = settingsListCalls.at(-1)!.items.find((i: Any) => i.id === "thinking");
+	expect(row.currentValue).toBe("xhigh · not declared");
+
+	const screen = row.submenu(row.currentValue, () => {}).render(100).join("\n");
+	// With no declared level at all the note cannot promise a substitute: it says
+	// nothing is sent, and the substitution wording must be absent.
+	expect(screen).toContain("declares no level at all — nothing is sent");
+	expect(screen).not.toContain("compaction sends");
+});
+
 test("usage is split: accepted replies stay separate from discarded ones", async () => {
 	const model = makeModel("prov", "usage-model", 16000);
 	writeRawSettings({ model: "session" });
