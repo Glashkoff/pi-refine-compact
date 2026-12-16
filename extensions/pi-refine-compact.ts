@@ -118,7 +118,7 @@ const DEFAULTS = {
 		max: 32768,
 	} satisfies Record<ModelThinkingLevel, number>,
 	/** Retries per summarizer call — pi's default retry policy, mirrored here
-	 * because modelRegistry.complete bypasses the session-level retry wrapper
+	 * because modelRegistry.streamSimple bypasses the session-level retry wrapper
 	 * (baseDelayMs 1000, exponential backoff, capped at retryMaxDelayMs). */
 	retryAttempts: 3,
 	retryBaseDelayMs: 1000,
@@ -1140,7 +1140,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		// The settings may name a level this build has never heard of (pi ships new
 		// ones), so the cast is a promise the compiler cannot keep: clampThinkingLevel
 		// is what actually decides, using the model's real list.
-		let reasoning: ModelThinkingLevel | undefined;
+		let reasoning: Exclude<ModelThinkingLevel, "off"> | undefined;
 		let clampedFrom: string | undefined;
 		if (requested) {
 			const clamped = clampThinkingLevel(model, requested as ModelThinkingLevel);
@@ -1320,7 +1320,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		 * `stop:"length"` (LengthCapError) fail immediately; a real signal abort
 		 * cancels the compaction. Mirrors pi's default retry policy
 		 * (maxRetries 3, baseDelayMs 1000, exponential, cap 60s), which the
-		 * extension bypasses by calling modelRegistry.complete directly. */
+		 * extension bypasses by calling modelRegistry.streamSimple directly. */
 		async function callSummarizer(promptText: string, label: string): Promise<string> {
 			let lastErr = "unknown";
 			for (let attempt = 1; attempt <= DEFAULTS.retryAttempts; attempt++) {

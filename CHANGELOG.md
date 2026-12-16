@@ -3,6 +3,15 @@
 Notable changes per version (Keep a Changelog format, SemVer).
 
 
+## [0.3.1] - unreleased
+
+### Fixed
+
+- **Choosing a thinking level now reaches the summarizer.** The request went
+  out through a path that ignores the level, so the provider used its own
+  default. Reported and fixed by @mcgrapeng in
+  [#3](https://github.com/Glashkoff/pi-refine-compact/pull/3).
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
