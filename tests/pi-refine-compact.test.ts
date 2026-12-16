@@ -203,6 +203,10 @@ interface CtxOptions {
 function makeCtx(opts: CtxOptions) {
 	const notifications: { message: string; level: string }[] = [];
 	const completeCalls: { modelRef: string; options?: Any }[] = [];
+	/** Which modelRegistry entry point each summarizer request went through.
+	 *  Only `streamSimple` maps `reasoning` to the provider's reasoning effort;
+	 *  `complete` (ApiStreamOptions) drops it. */
+	const entryPointCalls: string[] = [];
 	const ctx: Any = {
 		ui: {
 			notify: (message: string, level: string) => {
@@ -215,15 +219,23 @@ function makeCtx(opts: CtxOptions) {
 			find: (p: string, id: string) =>
 				(opts.available ?? []).find((m: Any) => m.provider === p && m.id === id),
 			complete: async (model: Any, _context: Any, options: Any) => {
+				entryPointCalls.push("complete");
 				completeCalls.push({ modelRef: `${model.provider}/${model.id}`, options });
 				return okResponse();
 			},
+			streamSimple: (model: Any, _context: Any, options: Any) => ({
+				result: async () => {
+					entryPointCalls.push("streamSimple");
+					completeCalls.push({ modelRef: `${model.provider}/${model.id}`, options });
+					return okResponse();
+				},
+			}),
 		},
 		model: opts.model,
 		thinkingLevel: opts.thinkingLevel,
 		sessionManager: { getSessionId: () => opts.sessionId },
 	};
-	return { ctx, notifications, completeCalls };
+	return { ctx, notifications, completeCalls, entryPointCalls };
 }
 
 function turns(count: number, seed: string): Any[] {
@@ -272,6 +284,33 @@ afterAll(() => rmSync(AGENT_DIR, { recursive: true, force: true }));
 test("registers the compact-model command and the session_before_compact hook", () => {
 	expect(typeof command?.handler).toBe("function");
 	expect(typeof compactHandler).toBe("function");
+});
+
+// ---------------------------------------------------------------------------
+// The summarizer entry point
+// ---------------------------------------------------------------------------
+
+test("summarizer requests go through streamSimple, the only entry point that maps reasoning", async () => {
+	// modelRegistry.complete is typed over ApiStreamOptions and runs
+	// runtime.stream -> provider.stream, which never reads options.reasoning.
+	// Only streamSimple (SimpleStreamOptions) turns reasoning into the
+	// provider's reasoning effort. Calling complete sends every compaction
+	// without a thinking level even though options.reasoning was passed.
+	const model = { ...makeModel("prov", "entry-model", 16000), thinkingLevelMap: { off: null } };
+	writeRawSettings({ model: "session" });
+	const { ctx, entryPointCalls, completeCalls } = makeCtx({
+		sessionId: "entry-point",
+		model,
+		available: [model],
+		thinkingLevel: "high",
+	});
+
+	const result = await compactHandler(makeEvent(turns(4, "entry")), ctx);
+
+	expect(result?.compaction).toBeDefined();
+	expect(entryPointCalls.length).toBeGreaterThan(0);
+	expect(entryPointCalls.every((name) => name === "streamSimple")).toBe(true);
+	expect(completeCalls.every((c) => c.options?.reasoning === "high")).toBe(true);
 });
 
 // ---------------------------------------------------------------------------
@@ -981,7 +1020,7 @@ test("usage is split: accepted replies stay separate from discarded ones", async
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	});
 	let call = 0;
-	(ctx.modelRegistry as Any).complete = async () => {
+	const reply = async () => {
 		call++;
 		// The first reply is paid for and thrown away (length cap → split);
 		// the two halves produce the text that survives.
@@ -989,6 +1028,8 @@ test("usage is split: accepted replies stay separate from discarded ones", async
 			? { content: [{ type: "text", text: "## Goal\ncut" }], stopReason: "length", usage: usage(1000, 8) }
 			: { content: [{ type: "text", text: "## Goal\nhalf" }], stopReason: "stop", usage: usage(600, 100) };
 	};
+	(ctx.modelRegistry as Any).complete = reply;
+	(ctx.modelRegistry as Any).streamSimple = () => ({ result: reply });
 
 	const result = await compactHandler(makeEvent(turns(6, "usage-split")), ctx);
 	const budgets = result.compaction.details;

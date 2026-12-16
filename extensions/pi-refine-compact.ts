@@ -1325,7 +1325,7 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 			let lastErr = "unknown";
 			for (let attempt = 1; attempt <= DEFAULTS.retryAttempts; attempt++) {
 				if (signal?.aborted) throw new Error("Compaction cancelled");
-				const response = await ctx.modelRegistry.complete(
+				const response = await ctx.modelRegistry.streamSimple(
 					model,
 					{
 						systemPrompt: SYSTEM_PROMPT,
@@ -1339,9 +1339,11 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 						// Explicit level: thinking shares maxTokens with the visible
 						// summary on every provider, so an uncontrolled default can
 						// starve the answer. Omitted for non-thinking models.
+						// streamSimple (not complete): only it maps `reasoning` to the
+						// provider's reasoning effort; complete drops it.
 							...(reasoning !== undefined ? { reasoning } : {}),
 					},
-				);
+				).result();
 				const stop = (response as { stopReason?: string }).stopReason;
 				// stop:"aborted" normally means real cancellation (signal aborted) — fatal.
 				// Some providers also surface it when the connection drops mid-stream with
