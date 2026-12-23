@@ -1725,17 +1725,29 @@ function approxChars(messages: AgentMessage[]): number {
 			chars += content.length;
 		} else if (Array.isArray(content)) {
 			for (const block of content) {
-				if (block && typeof block === "object" && "text" in block) chars += String((block as { text?: string }).text ?? "").length;
-				// Non-text blocks (tool calls with their arguments, thinking, etc.)
-				// are serialized into the prompt verbatim — count their whole JSON
-				// size. The old +200-char assistant heuristic missed tool-call
-				// arguments (commands, code, file contents), which made estimates
-				// undershoot by several times and fired bogus preemptive splits.
-				// Image base64 is never serialized (pi's contentText keeps text blocks
-				// only) and messagesForSummary replaces images with short tags before
-				// this runs. Keep a tag-sized stand-in in case one ever slips through.
-				else if (block && typeof block === "object" && (block as { type?: unknown }).type === "image") chars += 64;
-				else if (block && typeof block === "object") chars += JSON.stringify(block).length;
+				if (!block || typeof block !== "object") {
+					continue;
+				}
+				const type = (block as { type?: unknown }).type;
+				// pi's serializer drops thinking blocks and images — only text and
+				// tool calls reach the prompt. Images are tagged by messagesForSummary
+				// before this runs; a stray image counts as a tag-sized stand-in.
+				if (type === "thinking") {
+					continue;
+				}
+				if (type === "image") {
+					chars += 64;
+					continue;
+				}
+				if ("text" in block) {
+					chars += String((block as { text?: string }).text ?? "").length;
+					continue;
+				}
+				// Tool calls are serialized with their arguments — count the whole
+				// JSON. The old +200-char assistant heuristic missed tool-call
+				// arguments (commands, code, file contents), undermeasuring by
+				// several times and firing bogus preemptive splits.
+				chars += JSON.stringify(block).length;
 			}
 		}
 		if (m.role === "toolResult") chars += 500; // serialize truncates to ~2000 chars

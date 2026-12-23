@@ -1120,3 +1120,38 @@ test("image base64 is replaced by compact tags before chunking and summarizing",
 	expect(messages[0].content[1].data).toBe(imageData);
 	expect(readResult.content[1].type).toBe("image");
 });
+
+test("thinking blocks are not counted in chunk sizing", async () => {
+	// A long reasoning block is as large as an image payload, and pi's
+	// serializer drops thinking just like image bytes. Counted, each turn here
+	// measures ~133k tokens and becomes its own chunk; skipped, it all fits one.
+	const reasoning = "t".repeat(400_000);
+	const assistantTurn = (label: string) => ({
+		role: "assistant",
+		content: [
+			{ type: "thinking", thinking: reasoning },
+			{ type: "text", text: `answer ${label}` },
+		],
+	});
+	const messages = [
+		{ role: "user", content: "first question" },
+		assistantTurn("one"),
+		{ role: "user", content: "second question" },
+		assistantTurn("two"),
+		{ role: "user", content: "third question" },
+		assistantTurn("three"),
+	];
+
+	writeRawSettings({ model: "prov/summarizer" });
+	const summarizer = makeModel("prov", "summarizer", 16000);
+	const { ctx } = makeCtx({
+		sessionId: "thinking-size",
+		model: makeModel("prov", "main", 16000),
+		available: [summarizer],
+	});
+
+	const result = await compactHandler(makeEvent(messages), ctx);
+
+	expect(result?.compaction).toBeDefined();
+	expect(result.compaction.details.chunks).toBe(1);
+});
