@@ -202,7 +202,7 @@ interface CtxOptions {
 
 function makeCtx(opts: CtxOptions) {
 	const notifications: { message: string; level: string }[] = [];
-	const completeCalls: { modelRef: string; options?: Any }[] = [];
+	const completeCalls: { modelRef: string; options?: Any; context?: Any }[] = [];
 	/** Which modelRegistry entry point each summarizer request went through.
 	 *  Only `streamSimple` maps `reasoning` to the provider's reasoning effort;
 	 *  `complete` (ApiStreamOptions) drops it. */
@@ -220,13 +220,13 @@ function makeCtx(opts: CtxOptions) {
 				(opts.available ?? []).find((m: Any) => m.provider === p && m.id === id),
 			complete: async (model: Any, _context: Any, options: Any) => {
 				entryPointCalls.push("complete");
-				completeCalls.push({ modelRef: `${model.provider}/${model.id}`, options });
+				completeCalls.push({ modelRef: `${model.provider}/${model.id}`, options, context: _context });
 				return okResponse();
 			},
 			streamSimple: (model: Any, _context: Any, options: Any) => ({
 				result: async () => {
 					entryPointCalls.push("streamSimple");
-					completeCalls.push({ modelRef: `${model.provider}/${model.id}`, options });
+					completeCalls.push({ modelRef: `${model.provider}/${model.id}`, options, context: _context });
 					return okResponse();
 				},
 			}),
@@ -1042,4 +1042,81 @@ test("usage is split: accepted replies stay separate from discarded ones", async
 	// The reported total is the money truth: accepted + discarded.
 	expect(result.compaction.usage.input).toBe(2200);
 	expect(result.compaction.usage.output).toBe(208);
+});
+
+// ---------------------------------------------------------------------------
+// Images
+// ---------------------------------------------------------------------------
+
+test("image base64 is replaced by compact tags before chunking and summarizing", async () => {
+	const imageData = "A".repeat(400_000); // one screenshot's base64, ~293 KB decoded
+	const userImage = {
+		role: "user",
+		content: [
+			{ type: "text", text: "what is wrong in this screenshot?" },
+			{ type: "image", data: imageData, mimeType: "image/png" },
+		],
+	};
+	const atFileImage = {
+		role: "user",
+		content: [
+			{ type: "text", text: '<file name="/home/u/photo.jpg"></file>\n' },
+			{ type: "image", data: imageData, mimeType: "image/jpeg" },
+		],
+	};
+	const readCall = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-read", name: "read", arguments: { path: "/tmp/shot.png" } }],
+	};
+	const readResult = {
+		role: "toolResult",
+		toolCallId: "call-read",
+		toolName: "read",
+		content: [
+			{ type: "text", text: "Read image file [image/png]" },
+			{ type: "image", data: imageData, mimeType: "image/png" },
+		],
+	};
+	const screenshotCall = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-shot", name: "browser_screenshot", arguments: {} }],
+	};
+	const screenshotResult = {
+		role: "toolResult",
+		toolCallId: "call-shot",
+		toolName: "browser_screenshot",
+		content: [{ type: "image", data: imageData, mimeType: "image/png" }],
+	};
+	const assistant = { role: "assistant", content: "ok" };
+	const messages = [userImage, assistant, atFileImage, assistant, readCall, readResult, screenshotCall, screenshotResult, assistant];
+
+	writeRawSettings({ model: "prov/summarizer" });
+	const summarizer = makeModel("prov", "summarizer", 16000);
+	const { ctx, completeCalls } = makeCtx({
+		sessionId: "images-tags",
+		model: makeModel("prov", "main", 16000),
+		available: [summarizer],
+	});
+
+	const result = await compactHandler(makeEvent(messages), ctx);
+
+	expect(result?.compaction).toBeDefined();
+	// Four images across two turns read as ~530k chars of base64 — each image
+	// turn became its own oversized chunk and its own summarizer request. With
+	// tags the whole history fits one chunk and one request.
+	expect(result.compaction.details.chunks).toBe(1);
+	expect(completeCalls.length).toBe(1);
+
+	const prompt = completeCalls[0].context.messages[0].content[0].text;
+	expect(prompt).not.toContain(imageData.slice(0, 64));
+	expect(prompt).toContain("[image: image/png, 293 KB]");
+	expect(prompt).toContain("[image: image/jpeg, 293 KB, /home/u/photo.jpg]");
+	expect(prompt).toContain("[image: image/png, 293 KB, /tmp/shot.png]");
+	expect(prompt).toContain("[image: image/png, 293 KB, tool: browser_screenshot]");
+	expect(prompt.match(/\[image:/g)?.length).toBe(4);
+
+	// The kept tail and session storage still hold the real image blocks.
+	expect(messages[0].content[1].type).toBe("image");
+	expect(messages[0].content[1].data).toBe(imageData);
+	expect(readResult.content[1].type).toBe("image");
 });

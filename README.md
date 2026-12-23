@@ -34,6 +34,7 @@ That's it. `off` (the default) — or a disabled extension — leaves pi's stock
 - `~` marks estimates: chars are converted to tokens by a rough `charsPerToken` ratio (±10–20% for prose).
 - The budget rows in the settings list are editable: Enter opens a one-line input, a number is stored as an explicit override, and an empty value or `auto` clears it back to the formula. Each row also prints where its current value comes from (`auto · 32k` = derived, a bare number = set explicitly, `3 (default)` = built in). Token budgets take integers ≥ 0; `charsPerToken` takes a number ≥ 1.
 - Extensions run with full system access — review the source before installing (it's one file: `extensions/pi-refine-compact.ts`; the only network calls it makes are the summarizer LLM requests you configure).
+- Images are summarized as compact `[image: <mime>, <size>, <path or tool>]` references, never as base64: pi's serializer sends no image bytes to the summarizer, so counting the payload made every image-bearing turn look oversized and become its own chunk. The original messages and kept tail retain the real images.
 
 ## Settings
 
