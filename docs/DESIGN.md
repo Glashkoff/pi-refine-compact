@@ -73,6 +73,8 @@ The history is serialized into chunks under three rules:
 
 Turns are accumulated greedily until the next turn would exceed `budget = min(⌈totalTokens / ratio⌉, chunkBudget)`, then a new chunk starts. If that produces fewer than `ratio` chunks, `rebalanceToChunks` either regroup neighboring turns into size-balanced groups or, when there are simply too few turns, cuts the flat message list at the nearest safe cut.
 
+Image blocks are replaced by compact text tags (`messagesForSummary`) before chunking: pi's `serializeConversation` emits text blocks only, so image base64 is never part of a summary request and must not be sized as if it were — an untagged image could look like hundreds of thousands of tokens and force one oversized chunk per image. The tag keeps a reference (`[image: mime, size, path]` from the matching tool call's `path`/`url` or pi's `<file name=…>` attachment text, or the tool name when nothing else is known). The original messages are not mutated, so the kept tail and session storage retain the real image blocks.
+
 ### 3. The refine loop
 
 ```

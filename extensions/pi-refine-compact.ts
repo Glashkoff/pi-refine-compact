@@ -1254,7 +1254,12 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 
 		// maxPromptTokens resolved above (budgets block); passed so chunking
 		// directly respects the prompt cap without preemptive splits.
-		const chunks = chunkByTurns(allMessages, ratio, sumCtx, safetyBudget, previousSummary, charsPerToken, maxPromptTokens);
+		// Replace image blocks with short text tags before sizing AND serialization:
+		// pi's serializer drops images, so their base64 must never count as prompt
+		// size (it inflated chunk plans by orders of magnitude), while a compact
+		// reference keeps the checkpoint aware that an image existed.
+		const summaryMessages = messagesForSummary(allMessages);
+		const chunks = chunkByTurns(summaryMessages, ratio, sumCtx, safetyBudget, previousSummary, charsPerToken, maxPromptTokens);
 		const totalChars = chunks.reduce((acc, c) => acc + approxChars(c), 0);
 		// Progress ledger for the transcript (durable session entries, not the
 		// model context): model + plan first, then one line per milestone.
@@ -1594,6 +1599,112 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 }
 
 // ============================================================================
+// Image placeholders: summarize images as compact references, never base64
+// ============================================================================
+
+/** Bytes in a base64 payload, discounting '=' padding. */
+function base64Bytes(data: string): number {
+	const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+	return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+}
+
+function formatImageSize(bytes: number): string {
+	if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/** Keep a reference on one line and short, so a tag never becomes a chunk of its own. */
+function clipRef(ref: string): string {
+	const oneLine = ref.replace(/\s+/g, " ").trim();
+	return oneLine.length > 160 ? `${oneLine.slice(0, 157)}...` : oneLine;
+}
+
+type ToolCallRef = { name?: string; path?: string; url?: string };
+
+/** pi stores no caption or path on an image block itself. Recover what the
+ *  session carries next to it: the tool call's path (read and friends) or url,
+ *  or the <file name="…"> reference pi emits for @image attachments. */
+function imageTag(
+	block: Record<string, unknown>,
+	message: AgentMessage,
+	userFileRef: string | undefined,
+	toolCalls: Map<string, ToolCallRef>,
+): string {
+	const mimeType = typeof block.mimeType === "string" ? block.mimeType : "image";
+	const data = typeof block.data === "string" ? block.data : "";
+	const parts = [mimeType, formatImageSize(base64Bytes(data))];
+	let ref = userFileRef;
+	if (!ref && message.role === "toolResult") {
+		const call = toolCalls.get(String((message as { toolCallId?: unknown }).toolCallId ?? ""));
+		ref = call?.path ?? call?.url;
+		if (!ref && call?.name) parts.push(`tool: ${clipRef(call.name)}`);
+	}
+	if (ref) parts.push(clipRef(ref));
+	return `[image: ${parts.join(", ")}]`;
+}
+
+/** File paths from pi's <file name="…"> text blocks, in image-attachment order. */
+function fileRefsInContent(content: unknown[]): string[] {
+	const refs: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const b = block as Record<string, unknown>;
+		if (b.type !== "text" || typeof b.text !== "string") continue;
+		for (const match of b.text.matchAll(/<file name="([^"]+)"/g)) refs.push(match[1]);
+	}
+	return refs;
+}
+
+/**
+ * Replace image blocks with short text tags before chunking and serialization.
+ * pi's serializeConversation drops image blocks (contentText keeps text only),
+ * so counting their base64 was pure phantom size — one screenshot could look
+ * like half a million tokens and become its own chunk, forcing one extra
+ * summarizer round-trip per image. The tags also keep the checkpoint aware a
+ * concrete image existed, with a path/reference when one is recoverable.
+ *
+ * Never mutates the input messages: the kept tail and session storage retain
+ * the real image blocks.
+ */
+function messagesForSummary(messages: AgentMessage[]): AgentMessage[] {
+	const toolCalls = new Map<string, ToolCallRef>();
+	for (const m of messages) {
+		if (m.role !== "assistant") continue;
+		const content = (m as { content?: unknown }).content;
+		if (!Array.isArray(content)) continue;
+		for (const block of content) {
+			if (!block || typeof block !== "object") continue;
+			const b = block as Record<string, unknown>;
+			if (b.type !== "toolCall" || typeof b.id !== "string") continue;
+			const args = b.arguments && typeof b.arguments === "object" ? (b.arguments as Record<string, unknown>) : undefined;
+			toolCalls.set(b.id, {
+				name: typeof b.name === "string" ? b.name : undefined,
+				path: typeof args?.path === "string" ? args.path : undefined,
+				url: typeof args?.url === "string" ? args.url : undefined,
+			});
+		}
+	}
+
+	let changed = false;
+	const out = messages.map((m) => {
+		const content = (m as { content?: unknown }).content;
+		if (!Array.isArray(content)) return m;
+		const hasImage = content.some((block) => !!block && typeof block === "object" && (block as { type?: unknown }).type === "image");
+		if (!hasImage) return m;
+		const userRefs = m.role === "user" ? fileRefsInContent(content) : [];
+		let imageIndex = 0;
+		const next = content.map((block) => {
+			if (!block || typeof block !== "object" || (block as { type?: unknown }).type !== "image") return block;
+			const tag = imageTag(block as Record<string, unknown>, m, userRefs[imageIndex++], toolCalls);
+			return { type: "text", text: tag };
+		});
+		changed = true;
+		return { ...(m as object), content: next } as unknown as AgentMessage;
+	});
+	return changed ? out : messages;
+}
+
+// ============================================================================
 // Chunking: turn boundaries, at least `ratio` chunks, safety budget per chunk
 // ============================================================================
 
@@ -1620,6 +1731,10 @@ function approxChars(messages: AgentMessage[]): number {
 				// size. The old +200-char assistant heuristic missed tool-call
 				// arguments (commands, code, file contents), which made estimates
 				// undershoot by several times and fired bogus preemptive splits.
+				// Image base64 is never serialized (pi's contentText keeps text blocks
+				// only) and messagesForSummary replaces images with short tags before
+				// this runs. Keep a tag-sized stand-in in case one ever slips through.
+				else if (block && typeof block === "object" && (block as { type?: unknown }).type === "image") chars += 64;
 				else if (block && typeof block === "object") chars += JSON.stringify(block).length;
 			}
 		}
