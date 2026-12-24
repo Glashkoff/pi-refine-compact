@@ -1255,15 +1255,15 @@ export default function piRefineCompactExtension(pi: ExtensionAPI) {
 		// maxPromptTokens resolved above (budgets block); passed so chunking
 		// directly respects the prompt cap without preemptive splits.
 		// Replace image blocks with short text tags before sizing AND serialization:
-		// pi's serializer drops images, so their base64 must never count as prompt
-		// size (it inflated chunk plans by orders of magnitude), while a compact
-		// reference keeps the checkpoint aware that an image existed.
+		// pi's serializer drops images, so their base64 never reaches the prompt,
+		// while the tag keeps the checkpoint aware an image existed and counts as
+		// ordinary text below.
 		const summaryMessages = messagesForSummary(allMessages);
 		const chunks = chunkByTurns(summaryMessages, ratio, sumCtx, safetyBudget, previousSummary, charsPerToken, maxPromptTokens);
-		const totalChars = chunks.reduce((acc, c) => acc + approxChars(c), 0);
+		const totalChars = chunks.reduce((acc, c) => acc + serializedChars(c), 0);
 		// Progress ledger for the transcript (durable session entries, not the
 		// model context): model + plan first, then one line per milestone.
-		const chunkSizes = chunks.map((c) => approxChars(c));
+		const chunkSizes = chunks.map((c) => serializedChars(c));
 		const totalSize = chunkSizes.reduce((a, b) => a + b, 0);
 		let currentChunk = 0;
 		const startedAt = Date.now();
@@ -1717,42 +1717,15 @@ function approxTokensOfChars(chars: number, charsPerToken: number): number {
 	return Math.ceil(chars / charsPerToken);
 }
 
-function approxChars(messages: AgentMessage[]): number {
-	let chars = 0;
-	for (const m of messages) {
-		const content = (m as { content?: unknown }).content;
-		if (typeof content === "string") {
-			chars += content.length;
-		} else if (Array.isArray(content)) {
-			for (const block of content) {
-				if (!block || typeof block !== "object") {
-					continue;
-				}
-				const type = (block as { type?: unknown }).type;
-				// pi's serializer drops thinking blocks and images — only text and
-				// tool calls reach the prompt. Images are tagged by messagesForSummary
-				// before this runs; a stray image counts as a tag-sized stand-in.
-				if (type === "thinking") {
-					continue;
-				}
-				if (type === "image") {
-					chars += 64;
-					continue;
-				}
-				if ("text" in block) {
-					chars += String((block as { text?: string }).text ?? "").length;
-					continue;
-				}
-				// Tool calls are serialized with their arguments — count the whole
-				// JSON. The old +200-char assistant heuristic missed tool-call
-				// arguments (commands, code, file contents), undermeasuring by
-				// several times and firing bogus preemptive splits.
-				chars += JSON.stringify(block).length;
-			}
-		}
-		if (m.role === "toolResult") chars += 500; // serialize truncates to ~2000 chars
-	}
-	return chars;
+/**
+ * Characters of the prompt text pi will build for these messages — measured by
+ * pi's own serializeConversation instead of inspecting raw message objects.
+ * Sizing therefore matches what is sent: thinking blocks and images are
+ * dropped, and tool results are truncated to 2000 chars (counting a 54k-char
+ * tool result in full overestimated the chunk several times over).
+ */
+function serializedChars(messages: AgentMessage[]): number {
+	return serializeConversation(convertToLlm(messages)).length;
 }
 
 /** Split into turns (a turn = user + the following assistant/tool messages). */
@@ -1810,7 +1783,7 @@ function splitInto2(chunk: AgentMessage[], charsPerToken: number): [AgentMessage
 	const turns = splitTurns(chunk);
 	if (turns.length >= 2) {
 		// Balance by size: accumulate turns up to half the total size.
-		const sizes = turns.map((t) => approxTokensOfChars(approxChars(t), charsPerToken));
+		const sizes = turns.map((t) => approxTokensOfChars(serializedChars(t), charsPerToken));
 		const total = sizes.reduce((a, b) => a + b, 0);
 		let accSize = 0;
 		let cut = 1;
@@ -1865,7 +1838,7 @@ function chunkByTurns(
 	));
 
 	// Estimate turn sizes.
-	const turnSizes = turns.map((t) => approxTokensOfChars(approxChars(t), charsPerToken));
+	const turnSizes = turns.map((t) => approxTokensOfChars(serializedChars(t), charsPerToken));
 	const totalTokens = turnSizes.reduce((a, b) => a + b, 0);
 
 	// Target: spread evenly over `ratio` chunks, but never above chunkBudget.
@@ -1910,7 +1883,7 @@ function rebalanceToChunks(turns: AgentMessage[][], turnSizes: number[], target:
 		// from its tool call).
 		const flat = turns.flat();
 		if (flat.length < target) return [flat];
-		const sizes = flat.map((m) => approxTokensOfChars(approxChars([m]), 3));
+		const sizes = flat.map((m) => approxTokensOfChars(serializedChars([m]), 3));
 		const total = sizes.reduce((a, b) => a + b, 0);
 		const chunks: AgentMessage[][] = [];
 		let start = 0;

@@ -73,7 +73,7 @@ The history is serialized into chunks under three rules:
 
 Turns are accumulated greedily until the next turn would exceed `budget = min(⌈totalTokens / ratio⌉, chunkBudget)`, then a new chunk starts. If that produces fewer than `ratio` chunks, `rebalanceToChunks` either regroup neighboring turns into size-balanced groups or, when there are simply too few turns, cuts the flat message list at the nearest safe cut.
 
-Image blocks are replaced by compact text tags (`messagesForSummary`) before chunking: pi's `serializeConversation` emits text blocks only, so image base64 is never part of a summary request and must not be sized as if it were — an untagged image could look like hundreds of thousands of tokens and force one oversized chunk per image. The tag keeps a reference (`[image: mime, size, path]` from the matching tool call's `path`/`url` or pi's `<file name=…>` attachment text, or the tool name when nothing else is known). The original messages are not mutated, so the kept tail and session storage retain the real image blocks. Thinking blocks are skipped by the same sizing rule for the same reason: pi's serializer omits them, so counting their JSON would overestimate the prompt.
+Image blocks are replaced by compact text tags (`messagesForSummary`) before chunking: pi's `serializeConversation` emits text blocks only, so image base64 never enters a summary request or its size. The tag keeps a reference (`[image: mime, size, path]` from the matching tool call's `path`/`url` or pi's `<file name=…>` attachment text, or the tool name when nothing else is known). The original messages are not mutated, so the kept tail and session storage retain the real image blocks. Sizes are measured by `serializedChars`, which runs pi's `serializeConversation` itself: thinking blocks, images and tool-result text beyond pi's 2000-char truncation are absent from the measure because they are absent from the prompt.
 
 ### 3. The refine loop
 
@@ -117,7 +117,7 @@ The final summary is wrapped in a **freshness marker** (checkpoint timestamp in 
 
 The `SYSTEM_PROMPT` forces summaries into English regardless of the conversation language (small/cheap models summarize measurably better in EN; code identifiers, file paths, commands, and error messages stay verbatim).
 
-All size estimates are char-based — `approxTokensOfChars = ceil(chars / charsPerToken)` — to stay tokenizer-independent. The default `charsPerToken = 3` was raised from 4 after real sessions: Cyrillic prose plus JSON tool-call wrappers run ~2.4 real chars/token, so `/4` systematically underestimated chunk sizes and caused overflows. English-only conversations can raise it to 4 (larger chunks, fewer calls); CJK-heavy ones lower it toward 1.5–2.
+Character counts come from pi's serializer (`serializedChars`, which calls `serializeConversation`), so chunking measures the prompt pi builds, including its 2000-char tool-result truncation. Tokens remain an estimate — `approxTokensOfChars = ceil(chars / charsPerToken)` — to stay tokenizer-independent; the test stub mirrors the same serialization rules. The default `charsPerToken = 3` was raised from 4 after real sessions: Cyrillic prose plus JSON tool-call wrappers run ~2.4 real chars/token, so `/4` systematically underestimated chunk sizes and caused overflows. English-only conversations can raise it to 4 (larger chunks, fewer calls); CJK-heavy ones lower it toward 1.5–2.
 
 ### Non-configurable constants
 

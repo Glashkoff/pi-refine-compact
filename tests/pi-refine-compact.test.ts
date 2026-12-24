@@ -22,9 +22,81 @@ let uuidCounter = 0;
 /** Rows handed to SettingsList — the fake records them, so the suite can assert
  * on what the extension builds without depending on pi-tui's renderer. */
 const settingsListCalls: { items: Any[]; onChange: (id: string, value: string) => void }[] = [];
+const TOOL_RESULT_MAX_CHARS = 2000;
+
+/** Mirrors pi's serializeConversation: text blocks and tool calls only;
+ * thinking and image blocks are dropped; tool results are truncated to
+ * 2000 chars with a marker. */
+function serializeConversationStub(v: unknown): string {
+	const messages = Array.isArray(v) ? (v as Any[]) : [];
+	const textOf = (content: unknown): string => {
+		if (typeof content === "string") {
+			return content;
+		}
+		if (!Array.isArray(content)) {
+			return "";
+		}
+		return content
+			.filter((block: Any) => block && block.type === "text")
+			.map((block: Any) => String(block.text ?? ""))
+			.join("\n");
+	};
+	const parts: string[] = [];
+	for (const message of messages) {
+		if (!message || typeof message !== "object") {
+			continue;
+		}
+		if (message.role === "user") {
+			const text = textOf(message.content);
+			if (text) {
+				parts.push(`[User]: ${text}`);
+			}
+			continue;
+		}
+		if (message.role === "toolResult") {
+			const text = textOf(message.content);
+			if (!text) {
+				continue;
+			}
+			const shown = text.length <= TOOL_RESULT_MAX_CHARS
+				? text
+				: `${text.slice(0, TOOL_RESULT_MAX_CHARS)}\n\n[... ${text.length - TOOL_RESULT_MAX_CHARS} more characters truncated]`;
+			parts.push(`[Tool result]: ${shown}`);
+			continue;
+		}
+		if (message.role !== "assistant") {
+			continue;
+		}
+		if (typeof message.content === "string") {
+			if (message.content) {
+				parts.push(`[Assistant]: ${message.content}`);
+			}
+			continue;
+		}
+		const blocks = Array.isArray(message.content) ? message.content : [];
+		const toolCalls: string[] = [];
+		for (const block of blocks) {
+			if (!block || block.type !== "toolCall") {
+				continue;
+			}
+			const args = Object.entries(block.arguments ?? {})
+				.map(([key, value]) => `${key}=${JSON.stringify(value)}`)
+				.join(", ");
+			toolCalls.push(`${block.name}(${args})`);
+		}
+		if (blocks.some((block: Any) => block && block.type === "text")) {
+			parts.push(`[Assistant]: ${textOf(blocks)}`);
+		}
+		if (toolCalls.length > 0) {
+			parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
+		}
+	}
+	return parts.join("\n\n");
+}
+
 mock.module("@earendil-works/pi-coding-agent", () => ({
 	convertToLlm: (v: unknown) => v,
-	serializeConversation: (v: unknown) => JSON.stringify(v),
+	serializeConversation: serializeConversationStub,
 }));
 mock.module("@earendil-works/pi-tui", () => ({
 	// Layout container: mirrors pi-tui's children plumbing (the array and the
@@ -1154,4 +1226,42 @@ test("thinking blocks are not counted in chunk sizing", async () => {
 
 	expect(result?.compaction).toBeDefined();
 	expect(result.compaction.details.chunks).toBe(1);
+});
+
+test("large tool results are sized as pi serializes them, truncated to 2000 chars", async () => {
+	// Counting every character of a tool result inflated the estimate; pi's
+	// serializeConversation keeps the first 2000 and drops the rest.
+	const longOutput = "x".repeat(40_000);
+	const toolTurn = (label: string) => [
+		{ role: "user", content: `question ${label}` },
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: `call-${label}`, name: "bash", arguments: { command: "cat big.log" } }],
+		},
+		{
+			role: "toolResult",
+			toolCallId: `call-${label}`,
+			toolName: "bash",
+			content: [{ type: "text", text: longOutput }],
+		},
+	];
+	const messages = [...toolTurn("one"), ...toolTurn("two"), ...toolTurn("three")];
+
+	writeRawSettings({ model: "prov/summarizer" });
+	const summarizer = makeModel("prov", "summarizer", 16000);
+	const { ctx, completeCalls } = makeCtx({
+		sessionId: "tool-result-size",
+		model: makeModel("prov", "main", 16000),
+		available: [summarizer],
+	});
+
+	const result = await compactHandler(makeEvent(messages), ctx);
+
+	expect(result?.compaction).toBeDefined();
+	// Counted in full, 120k chars of output would be ~40k tokens and each turn
+	// its own chunk; truncated like the real prompt it fits one chunk.
+	expect(result.compaction.details.chunks).toBe(1);
+	expect(completeCalls.length).toBe(1);
+	const prompt = completeCalls[0].context.messages[0].content[0].text;
+	expect(prompt).toContain("more characters truncated");
 });
