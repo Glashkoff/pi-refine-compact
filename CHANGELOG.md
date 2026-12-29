@@ -3,7 +3,7 @@
 Notable changes per version (Keep a Changelog format, SemVer).
 
 
-## [0.3.2] - unreleased
+## [0.3.2] - 2026-12-29
 
 ### Fixed
 
