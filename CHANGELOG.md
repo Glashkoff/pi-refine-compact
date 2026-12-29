@@ -3,6 +3,23 @@
 Notable changes per version (Keep a Changelog format, SemVer).
 
 
+## [0.3.2] - unreleased
+
+### Fixed
+
+- **Images no longer inflate the chunk plan.** `approxChars` counted each
+  image's base64 payload, although pi's serializer sends no image bytes to the
+  summarizer; an image-heavy turn became its own chunk. Image blocks are now
+  replaced by compact `[image: <mime>, <size>, <path>]` tags before sizing and
+  serialization, and the original messages stay untouched. Fixed by @mixedCase
+  in [#4](https://github.com/Glashkoff/pi-refine-compact/pull/4).
+- **Thinking blocks no longer count toward chunk sizes.** pi's serializer drops
+  them before the prompt, so their JSON only inflated the estimate.
+- **Chunk sizes match what pi sends.** Sizes now come from pi's
+  `serializeConversation` instead of a walk over raw message objects, so tool
+  results count after pi's 2000-char truncation and chunk plans and progress
+  numbers match the real prompt.
+
 ## [0.3.1] - 2026-12-16
 
 ### Fixed
